@@ -1,0 +1,499 @@
+import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
+import fontkit from "@pdf-lib/fontkit";
+import { ensurePdfJsWorker } from "./appendPdfPages";
+import { compressPdfUnderMaxBytes } from "./compressPdf";
+
+/** PDF-safe font families available without embedding custom files. */
+export type OverlayFontId = "helvetica" | "times" | "courier" | "custom";
+export type OverlayTextAlign = "left" | "center" | "right";
+
+export const OVERLAY_FONTS: { id: OverlayFontId; label: string; css: string }[] = [
+  { id: "helvetica", label: "Helvetica", css: "Helvetica, Arial, sans-serif" },
+  { id: "times", label: "Times", css: '"Times New Roman", Times, serif' },
+  { id: "courier", label: "Courier", css: '"Courier New", Courier, monospace' },
+];
+
+export type TextOverlay = {
+  id: string;
+  /** 1-based page number */
+  page: number;
+  /** Horizontal position as fraction of page width (0–1, left origin). */
+  x: number;
+  /** Vertical position as fraction of page height (0–1, top origin). */
+  y: number;
+  /**
+   * Box width as fraction of page width.
+   * Background and wrapping use this when set.
+   */
+  boxW: number;
+  /** Box height as fraction of page height. */
+  boxH: number;
+  text: string;
+  /** Font size in PDF points. */
+  fontSize: number;
+  /** Standard PDF font family. */
+  fontFamily?: OverlayFontId;
+  /**
+   * Desktop: embedded system/custom font (TTF/OTF) as base64.
+   * When set, pdf-lib embeds this font instead of a StandardFont.
+   */
+  customFontBase64?: string;
+  /** CSS family name used in the live overlay preview for a custom font. */
+  customFontCss?: string;
+  /** Hex color, e.g. #102033 */
+  color: string;
+  /**
+   * Optional opaque fill behind the text (hex).
+   * Use to cover existing PDF text by matching the page color (often white).
+   */
+  backgroundColor?: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  /** Horizontal alignment within the overlay box. */
+  textAlign?: OverlayTextAlign;
+  /** Border thickness in PDF points. 0 / omit = no border. */
+  borderWidth?: number;
+  /** Hex border color when borderWidth > 0. */
+  borderColor?: string;
+};
+
+export function resolveOverlayFontId(overlay: Pick<TextOverlay, "fontFamily">): OverlayFontId {
+  return overlay.fontFamily ?? "helvetica";
+}
+
+export function resolveOverlayTextAlign(
+  overlay: Pick<TextOverlay, "textAlign">,
+): OverlayTextAlign {
+  if (overlay.textAlign === "center" || overlay.textAlign === "right") {
+    return overlay.textAlign;
+  }
+  return "left";
+}
+
+/** Horizontal start of a line within a box for the given alignment. */
+export function alignedLineX(
+  align: OverlayTextAlign,
+  boxLeft: number,
+  pad: number,
+  innerWidth: number,
+  lineWidth: number,
+): number {
+  if (align === "center") return boxLeft + pad + Math.max(0, (innerWidth - lineWidth) / 2);
+  if (align === "right") return boxLeft + pad + Math.max(0, innerWidth - lineWidth);
+  return boxLeft + pad;
+}
+
+export function overlayFontCss(
+  overlay: Pick<TextOverlay, "fontFamily" | "customFontCss">,
+): string {
+  if (overlay.customFontCss) return overlay.customFontCss;
+  const id = resolveOverlayFontId(overlay);
+  return OVERLAY_FONTS.find((f) => f.id === id)?.css ?? OVERLAY_FONTS[0].css;
+}
+
+function hexToRgb01(hex: string): { r: number; g: number; b: number } {
+  const raw = hex.replace("#", "").trim();
+  const full =
+    raw.length === 3
+      ? raw
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : raw.padEnd(6, "0").slice(0, 6);
+  return {
+    r: Number.parseInt(full.slice(0, 2), 16) / 255,
+    g: Number.parseInt(full.slice(2, 4), 16) / 255,
+    b: Number.parseInt(full.slice(4, 6), 16) / 255,
+  };
+}
+
+function overlayLines(text: string): string[] {
+  return text.replace(/\r\n/g, "\n").split("\n");
+}
+
+let measureCanvasCtx: CanvasRenderingContext2D | null = null;
+let measureDomEl: HTMLSpanElement | null = null;
+
+function getMeasureCtx(): CanvasRenderingContext2D | null {
+  if (typeof document === "undefined") return null;
+  if (measureCanvasCtx) return measureCanvasCtx;
+  const canvas = document.createElement("canvas");
+  measureCanvasCtx = canvas.getContext("2d");
+  return measureCanvasCtx;
+}
+
+/** Measure a single line with the same font stack the overlay preview uses. */
+function measureLineWidthPx(
+  text: string,
+  sizePx: number,
+  overlay: Pick<TextOverlay, "bold" | "italic" | "fontFamily">,
+): number {
+  const sample = text || " ";
+  if (typeof document !== "undefined") {
+    if (!measureDomEl) {
+      measureDomEl = document.createElement("span");
+      measureDomEl.setAttribute("aria-hidden", "true");
+      measureDomEl.style.cssText =
+        "position:absolute;left:-99999px;top:0;visibility:hidden;white-space:nowrap;padding:0;margin:0;border:0;";
+      document.body.appendChild(measureDomEl);
+    }
+    measureDomEl.style.font = canvasFontStyle(overlay, sizePx);
+    measureDomEl.textContent = sample;
+    const w = measureDomEl.getBoundingClientRect().width;
+    if (Number.isFinite(w) && w > 0) return w;
+  }
+
+  const ctx = getMeasureCtx();
+  if (ctx) {
+    ctx.font = canvasFontStyle(overlay, sizePx);
+    return ctx.measureText(sample).width;
+  }
+  return sample.length * sizePx * 0.55;
+}
+
+/**
+ * Size an overlay box to Helvetica text metrics (single- or multi-line).
+ * `pageWidth` / `pageHeight` are PDF page size in points.
+ */
+export function fitOverlayBoxToText(
+  overlay: Pick<
+    TextOverlay,
+    "text" | "fontSize" | "fontFamily" | "bold" | "italic" | "x" | "y"
+  >,
+  pageWidth: number,
+  pageHeight: number,
+): { boxW: number; boxH: number } {
+  const pw = Math.max(1, pageWidth);
+  const ph = Math.max(1, pageHeight);
+  const size = Math.max(2, overlay.fontSize);
+  const lines = overlayLines(overlay.text || " ").map((l) => l || " ");
+  const pad = 1;
+  const probe = 100;
+  const lineHeight = size * (lines.length > 1 ? 1.25 : 1.05);
+
+  let maxW = size * 0.55;
+  for (const line of lines) {
+    const measured = measureLineWidthPx(line, probe, overlay) * (size / probe);
+    maxW = Math.max(maxW, measured);
+  }
+
+  const boxW = Math.min(0.98 - overlay.x, Math.max(0.01, (maxW + pad) / pw));
+  const boxH = Math.min(
+    0.98 - overlay.y,
+    Math.max(0.008, (lines.length * lineHeight + pad) / ph),
+  );
+  return { boxW, boxH };
+}
+
+function pickStandardFont(overlay: TextOverlay): StandardFonts {
+  const family = resolveOverlayFontId(overlay);
+  const bold = !!overlay.bold;
+  const italic = !!overlay.italic;
+
+  if (family === "times") {
+    if (bold && italic) return StandardFonts.TimesRomanBoldItalic;
+    if (bold) return StandardFonts.TimesRomanBold;
+    if (italic) return StandardFonts.TimesRomanItalic;
+    return StandardFonts.TimesRoman;
+  }
+  if (family === "courier") {
+    if (bold && italic) return StandardFonts.CourierBoldOblique;
+    if (bold) return StandardFonts.CourierBold;
+    if (italic) return StandardFonts.CourierOblique;
+    return StandardFonts.Courier;
+  }
+  if (bold && italic) return StandardFonts.HelveticaBoldOblique;
+  if (bold) return StandardFonts.HelveticaBold;
+  if (italic) return StandardFonts.HelveticaOblique;
+  return StandardFonts.Helvetica;
+}
+
+function canvasFontStyle(
+  overlay: Pick<TextOverlay, "bold" | "italic" | "fontFamily" | "customFontCss">,
+  size: number,
+): string {
+  const weight = overlay.bold ? "bold" : "normal";
+  const style = overlay.italic ? "italic" : "normal";
+  return `${style} ${weight} ${size}px ${overlayFontCss(overlay)}`;
+}
+
+type PdfJsDoc = {
+  numPages: number;
+  getPage: (pageNumber: number) => Promise<{
+    getViewport: (params: { scale: number }) => { width: number; height: number };
+    render: (params: {
+      canvasContext: CanvasRenderingContext2D;
+      viewport: { width: number; height: number };
+      canvas: HTMLCanvasElement;
+    }) => { promise: Promise<void> };
+  }>;
+  destroy: () => Promise<void>;
+};
+
+async function openPdfJs(bytes: Uint8Array): Promise<PdfJsDoc> {
+  await ensurePdfJsWorker();
+  const { pdfjs } = await import("react-pdf");
+  const task = pdfjs.getDocument({ data: bytes.slice() });
+  return (await task.promise) as unknown as PdfJsDoc;
+}
+
+function drawOverlaysOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  canvasWidth: number,
+  canvasHeight: number,
+  overlays: TextOverlay[],
+  scale: number,
+) {
+  for (const overlay of overlays) {
+    const text = overlay.text.trimEnd();
+    if (!text.trim()) continue;
+    const x = overlay.x * canvasWidth;
+    const y = overlay.y * canvasHeight;
+    const size = Math.max(2, overlay.fontSize * scale);
+    const lines = overlayLines(text).map((l) => l || " ");
+    const lineHeight = size * (lines.length > 1 ? 1.25 : 1.05);
+    const pad = 0;
+
+    ctx.font = canvasFontStyle(overlay, size);
+    const measuredW = Math.max(
+      8,
+      ...lines.map((line) => ctx.measureText(line).width + 1),
+    );
+    const boxW = Math.max(overlay.boxW * canvasWidth, measuredW + pad * 2);
+    const boxH = Math.max(
+      overlay.boxH * canvasHeight,
+      lines.length * lineHeight + pad * 2,
+    );
+
+    if (overlay.backgroundColor) {
+      ctx.fillStyle = overlay.backgroundColor;
+      ctx.fillRect(x, y, boxW, boxH);
+    }
+
+    const borderW = overlay.borderWidth ?? 0;
+    if (borderW > 0) {
+      ctx.strokeStyle = overlay.borderColor || "#102033";
+      ctx.lineWidth = Math.max(1, borderW * scale);
+      ctx.strokeRect(
+        x + ctx.lineWidth / 2,
+        y + ctx.lineWidth / 2,
+        boxW - ctx.lineWidth,
+        boxH - ctx.lineWidth,
+      );
+    }
+
+    ctx.textBaseline = "top";
+    ctx.fillStyle = overlay.color || "#102033";
+    const align = resolveOverlayTextAlign(overlay);
+
+    lines.forEach((line, i) => {
+      const ly = y + pad + i * lineHeight;
+      if (ly > y + boxH) return;
+      const lineW = ctx.measureText(line).width;
+      const lx = alignedLineX(align, x, pad, Math.max(0, boxW - pad * 2), lineW);
+      ctx.fillText(line, lx, ly);
+      if (overlay.underline) {
+        ctx.strokeStyle = overlay.color || "#102033";
+        ctx.lineWidth = Math.max(1, size * 0.06);
+        ctx.beginPath();
+        ctx.moveTo(lx, ly + size + 1);
+        ctx.lineTo(lx + lineW, ly + size + 1);
+        ctx.stroke();
+      }
+    });
+  }
+}
+
+function drawOverlayOnPage(
+  page: PDFPage,
+  overlay: TextOverlay,
+  font: PDFFont,
+) {
+  const { width, height } = page.getSize();
+  const size = Math.max(2, overlay.fontSize);
+  const lines = overlayLines(overlay.text).map((l) => l || " ");
+  const lineHeight = size * (lines.length > 1 ? 1.25 : 1.05);
+  const pad = 0;
+  const measuredW = Math.max(
+    8,
+    ...lines.map((line) => font.widthOfTextAtSize(line, size) + 1),
+  );
+  const boxW = Math.max(overlay.boxW * width, measuredW + pad * 2);
+  const boxH = Math.max(
+    overlay.boxH * height,
+    lines.length * lineHeight + pad * 2,
+  );
+  const textX = overlay.x * width;
+  const textTop = height - overlay.y * height;
+  const borderW = overlay.borderWidth ?? 0;
+
+  if (overlay.backgroundColor || borderW > 0) {
+    const bg = overlay.backgroundColor ? hexToRgb01(overlay.backgroundColor) : null;
+    const bc = borderW > 0 ? hexToRgb01(overlay.borderColor || "#102033") : null;
+    page.drawRectangle({
+      x: textX,
+      y: textTop - boxH,
+      width: boxW,
+      height: boxH,
+      ...(bg ? { color: rgb(bg.r, bg.g, bg.b) } : {}),
+      ...(bc
+        ? { borderColor: rgb(bc.r, bc.g, bc.b), borderWidth: borderW }
+        : {}),
+    });
+  }
+
+  const { r, g, b } = hexToRgb01(overlay.color);
+  const color = rgb(r, g, b);
+  const align = resolveOverlayTextAlign(overlay);
+  const innerW = Math.max(0, boxW - pad * 2);
+  lines.forEach((line, i) => {
+    const baseline = textTop - pad - size - i * lineHeight;
+    if (baseline < textTop - boxH) return;
+    const lineW = font.widthOfTextAtSize(line || " ", size);
+    const lineX = alignedLineX(align, textX, pad, innerW, lineW);
+    page.drawText(line, {
+      x: lineX,
+      y: baseline,
+      size,
+      font,
+      color,
+    });
+    if (overlay.underline) {
+      page.drawLine({
+        start: { x: lineX, y: baseline - 1 },
+        end: { x: lineX + lineW, y: baseline - 1 },
+        thickness: Math.max(0.6, size * 0.05),
+        color,
+      });
+    }
+  });
+}
+
+/**
+ * Burns text overlays into a PDF.
+ * Non-encrypted: draws with pdf-lib.
+ * Encrypted: rasterizes affected pages (pdf.js) so content is preserved.
+ * Always tries to keep the result at or under 10 MB.
+ */
+export async function applyTextOverlaysToPdf(
+  file: File,
+  overlays: TextOverlay[],
+): Promise<{ file: File; stillOverLimit: boolean }> {
+  const usable = overlays.filter((o) => o.text.trim().length > 0);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const pageCount = src.getPageCount();
+
+  let edited: File = file;
+
+  if (usable.length > 0) {
+    if (!src.isEncrypted) {
+      src.registerFontkit(fontkit);
+      const fontCache = new Map<string, PDFFont>();
+      async function fontFor(overlay: TextOverlay) {
+        if (overlay.customFontBase64) {
+          const cacheKey = `custom:${overlay.customFontBase64.slice(0, 64)}`;
+          let font = fontCache.get(cacheKey);
+          if (!font) {
+            const raw = Uint8Array.from(atob(overlay.customFontBase64), (c) =>
+              c.charCodeAt(0),
+            );
+            font = await src.embedFont(raw, { subset: true });
+            fontCache.set(cacheKey, font);
+          }
+          return font;
+        }
+        const key = pickStandardFont(overlay);
+        const cacheKey = `std:${key}`;
+        let font = fontCache.get(cacheKey);
+        if (!font) {
+          font = await src.embedFont(key);
+          fontCache.set(cacheKey, font);
+        }
+        return font;
+      }
+
+      for (const overlay of usable) {
+        if (overlay.page < 1 || overlay.page > pageCount) continue;
+        const page = src.getPage(overlay.page - 1);
+        drawOverlayOnPage(page, overlay, await fontFor(overlay));
+      }
+      const saved = await src.save({ useObjectStreams: true });
+      const buf = saved.buffer.slice(
+        saved.byteOffset,
+        saved.byteOffset + saved.byteLength,
+      ) as ArrayBuffer;
+      edited = new File([buf], file.name || "edited.pdf", {
+        type: "application/pdf",
+        lastModified: Date.now(),
+      });
+    } else {
+      // Encrypted PDFs: rebuild via rasterization so existing content stays visible.
+      const jsDoc = await openPdfJs(bytes);
+      try {
+        const out = await PDFDocument.create();
+        const scale = 2;
+        const byPage = new Map<number, TextOverlay[]>();
+        for (const overlay of usable) {
+          const list = byPage.get(overlay.page) ?? [];
+          list.push(overlay);
+          byPage.set(overlay.page, list);
+        }
+
+        for (let pageNumber = 1; pageNumber <= jsDoc.numPages; pageNumber++) {
+          const page = await jsDoc.getPage(pageNumber);
+          const baseViewport = page.getViewport({ scale: 1 });
+          const viewport = page.getViewport({ scale });
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.ceil(viewport.width));
+          canvas.height = Math.max(1, Math.ceil(viewport.height));
+          const ctx = canvas.getContext("2d");
+          if (!ctx) throw new Error("Canvas is not available.");
+
+          await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+          const pageOverlays = byPage.get(pageNumber) ?? [];
+          if (pageOverlays.length > 0) {
+            drawOverlaysOnCanvas(ctx, canvas.width, canvas.height, pageOverlays, scale);
+          }
+
+          const blob = await new Promise<Blob>((resolve, reject) => {
+            canvas.toBlob(
+              (result) =>
+                result ? resolve(result) : reject(new Error("Failed to encode page.")),
+              "image/jpeg",
+              0.92,
+            );
+          });
+          const jpg = new Uint8Array(await blob.arrayBuffer());
+          const image = await out.embedJpg(jpg);
+          const outPage = out.addPage([baseViewport.width, baseViewport.height]);
+          outPage.drawImage(image, {
+            x: 0,
+            y: 0,
+            width: baseViewport.width,
+            height: baseViewport.height,
+          });
+        }
+
+        const saved = await out.save({ useObjectStreams: true });
+        const buf = saved.buffer.slice(
+          saved.byteOffset,
+          saved.byteOffset + saved.byteLength,
+        ) as ArrayBuffer;
+        edited = new File([buf], file.name || "edited.pdf", {
+          type: "application/pdf",
+          lastModified: Date.now(),
+        });
+      } finally {
+        await jsDoc.destroy();
+      }
+    }
+  }
+
+  const compressed = await compressPdfUnderMaxBytes(edited);
+  return {
+    file: compressed.file,
+    stillOverLimit: compressed.stillOverLimit,
+  };
+}

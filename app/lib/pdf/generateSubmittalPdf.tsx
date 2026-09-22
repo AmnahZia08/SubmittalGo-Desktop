@@ -1,0 +1,518 @@
+"use client";
+
+import {
+  Document,
+  Font,
+  Image as PdfImage,
+  Page,
+  StyleSheet,
+  Text,
+  View,
+  pdf,
+} from "@react-pdf/renderer";
+import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+import { getFile } from "../fileStore";
+import { appendPdfPages } from "./appendPdfPages";
+
+export type ProjectDetailRow = {
+  label: string;
+  value: string;
+};
+
+export type AttachmentRow = {
+  id: string;
+  name: string;
+  status: "attached" | "na";
+  storedFileName?: string;
+  storedFileType?: string;
+  storedFileSize?: number;
+  storedFileLastModified?: number;
+};
+
+const NOTO_SANS_FAMILY = "NotoSans";
+
+const colors = {
+  ink: "#102033",
+  muted: "#5b6b7c",
+  line: "#d7e0ea",
+  soft: "#f4f7fa",
+  softAlt: "#eef3f7",
+  accent: "#0f766e",
+  accentSoft: "#e7f7f3",
+  white: "#ffffff",
+};
+
+let fontsRegisteredPromise: Promise<void> | null = null;
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+async function ensurePdfFonts() {
+  if (!fontsRegisteredPromise) {
+    fontsRegisteredPromise = (async () => {
+      const res = await fetch("/fonts/NotoSans-Regular.ttf");
+      if (!res.ok) {
+        throw new Error(`Failed to download Noto Sans font (${res.status})`);
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const b64 = uint8ArrayToBase64(bytes);
+
+      Font.register({
+        family: NOTO_SANS_FAMILY,
+        src: `data:font/ttf;base64,${b64}`,
+      });
+
+      Font.registerEmojiSource({
+        format: "png",
+        url: "https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/",
+      });
+    })();
+  }
+
+  await fontsRegisteredPromise;
+}
+
+function createPdfStyles() {
+  return StyleSheet.create({
+    page: {
+      paddingTop: 40,
+      paddingBottom: 52,
+      paddingHorizontal: 42,
+      fontSize: 10.5,
+      fontFamily: "Helvetica",
+      color: colors.ink,
+      backgroundColor: colors.white,
+    },
+    pageBorder: {
+      position: "absolute",
+      top: 18,
+      left: 18,
+      right: 18,
+      bottom: 18,
+      borderWidth: 1,
+      borderColor: colors.ink,
+      borderRadius: 2,
+    },
+    topRule: {
+      height: 4,
+      backgroundColor: colors.accent,
+      marginBottom: 22,
+      borderRadius: 2,
+    },
+    brandHeader: {
+      flexDirection: "row",
+      justifyContent: "space-between",
+      alignItems: "center",
+      marginBottom: 28,
+      paddingBottom: 18,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.line,
+    },
+    brandCopy: {
+      flexGrow: 1,
+      paddingRight: 18,
+    },
+    eyebrow: {
+      fontSize: 9,
+      letterSpacing: 1.4,
+      color: colors.accent,
+      fontFamily: "Helvetica-Bold",
+      marginBottom: 6,
+      textTransform: "uppercase",
+    },
+    docTitle: {
+      fontSize: 22,
+      fontFamily: "Helvetica-Bold",
+      color: colors.ink,
+      letterSpacing: -0.3,
+      lineHeight: 1.2,
+    },
+    docSubtitle: {
+      marginTop: 6,
+      fontSize: 10,
+      color: colors.muted,
+      lineHeight: 1.4,
+    },
+    logoFrame: {
+      width: 140,
+      height: 64,
+      justifyContent: "center",
+      alignItems: "flex-end",
+    },
+    logo: {
+      width: 140,
+      height: 64,
+      objectFit: "contain",
+    },
+    sectionLabel: {
+      fontSize: 9,
+      letterSpacing: 1.2,
+      color: colors.accent,
+      fontFamily: "Helvetica-Bold",
+      textTransform: "uppercase",
+      marginBottom: 10,
+    },
+    table: {
+      borderWidth: 1,
+      borderColor: colors.line,
+      borderRadius: 8,
+      overflow: "hidden",
+    },
+    detailsHeader: {
+      flexDirection: "row",
+      backgroundColor: colors.accent,
+    },
+    detailsHeaderCell: {
+      paddingVertical: 9,
+      paddingHorizontal: 12,
+      color: colors.white,
+      fontSize: 9,
+      letterSpacing: 0.6,
+      fontFamily: "Helvetica-Bold",
+      textTransform: "uppercase",
+    },
+    row: {
+      flexDirection: "row",
+      borderBottomWidth: 1,
+      borderBottomColor: colors.line,
+      minHeight: 28,
+    },
+    rowAlt: {
+      backgroundColor: colors.soft,
+    },
+    cellKey: {
+      width: "34%",
+      paddingVertical: 9,
+      paddingHorizontal: 12,
+      backgroundColor: colors.accentSoft,
+      borderRightWidth: 1,
+      borderRightColor: colors.line,
+      fontFamily: "Helvetica-Bold",
+      fontSize: 10,
+      color: colors.ink,
+    },
+    cellKeyAlt: {
+      backgroundColor: "#dff3ee",
+    },
+    cellValue: {
+      width: "66%",
+      paddingVertical: 9,
+      paddingHorizontal: 12,
+      fontSize: 10.5,
+      color: colors.ink,
+      lineHeight: 1.35,
+    },
+    indexTitleBlock: {
+      marginBottom: 16,
+    },
+    indexHeader: {
+      flexDirection: "row",
+      backgroundColor: colors.accent,
+      alignItems: "center",
+    },
+    indexHeaderCell: {
+      paddingVertical: 9,
+      paddingHorizontal: 8,
+      color: colors.white,
+      fontSize: 8.5,
+      letterSpacing: 0.5,
+      fontFamily: "Helvetica-Bold",
+      textTransform: "uppercase",
+    },
+    indexRow: {
+      flexDirection: "row",
+      borderBottomWidth: 1,
+      borderBottomColor: colors.line,
+      alignItems: "center",
+      minHeight: 30,
+    },
+    indexCell: {
+      paddingVertical: 8,
+      paddingHorizontal: 8,
+      fontSize: 10,
+      color: colors.ink,
+    },
+    indexSno: { width: "10%", textAlign: "center" as const },
+    indexDesc: { width: "46%" },
+    indexYN: { width: "10%", textAlign: "center" as const },
+    indexMark: {
+      width: "10%",
+      textAlign: "center" as const,
+      fontFamily: NOTO_SANS_FAMILY,
+      fontSize: 12,
+      color: colors.accent,
+      paddingVertical: 8,
+    },
+    indexRemarks: { width: "14%" },
+    emptyIndex: {
+      paddingVertical: 16,
+      paddingHorizontal: 12,
+      color: colors.muted,
+      fontSize: 10,
+    },
+    headingPageTitle: {
+      fontSize: 24,
+      fontFamily: "Helvetica-Bold",
+      color: colors.ink,
+      marginTop: 36,
+      letterSpacing: -0.2,
+    },
+    headingRule: {
+      marginTop: 14,
+      width: 56,
+      height: 3,
+      backgroundColor: colors.accent,
+      borderRadius: 2,
+    },
+  });
+}
+
+async function fetchLogoDataUrl(): Promise<string | null> {
+  // Prefer JPEG/PNG — react-pdf does not reliably render WebP.
+  const candidates = ["/assets/logo.jpg", "/assets/logo.png", "/assets/logo.webp"];
+
+  for (const url of candidates) {
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) continue;
+      const blob = await res.blob();
+      if (!blob.size) continue;
+      return await blobToDataUrl(blob);
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+function PageBorder({ styles }: { styles: ReturnType<typeof createPdfStyles> }) {
+  return <View style={styles.pageBorder} fixed />;
+}
+
+function StatusMark({
+  active,
+  styles,
+}: {
+  active: boolean;
+  styles: ReturnType<typeof createPdfStyles>;
+}) {
+  return <Text style={styles.indexMark}>{active ? "✅" : ""}</Text>;
+}
+
+function BaseSubmittalDoc({
+  logoDataUrl,
+  projectDetails,
+  attachments,
+  styles,
+}: {
+  logoDataUrl: string | null;
+  projectDetails: ProjectDetailRow[];
+  attachments: AttachmentRow[];
+  styles: ReturnType<typeof createPdfStyles>;
+}) {
+  const details: Array<[string, string]> = (() => {
+    const rows = projectDetails
+      .map((r) => [r.label.trim(), r.value.trim()] as [string, string])
+      .filter(([k, v]) => k.length > 0 || v.length > 0);
+    if (rows.length === 0) {
+      return [["—", "No project details entered."]];
+    }
+    return rows.map(([k, v]) => [k || "—", v || "—"] as [string, string]);
+  })();
+
+  return (
+    <Document>
+      {/* Cover / project details */}
+      <Page size="A4" style={styles.page}>
+        <PageBorder styles={styles} />
+
+        <View style={styles.brandHeader}>
+          <View style={styles.brandCopy}>
+            <Text style={styles.docTitle}>Material Submittal Checklist</Text>
+          </View>
+          {logoDataUrl ? (
+            <View style={styles.logoFrame}>
+              <PdfImage style={styles.logo} src={logoDataUrl} />
+            </View>
+          ) : null}
+        </View>
+
+        <Text style={styles.sectionLabel}>Project details</Text>
+        <View style={styles.table}>
+          {details.map(([k, v], idx) => {
+            const isLast = idx === details.length - 1;
+            const alt = idx % 2 === 1;
+            return (
+              <View
+                key={`${idx}-${k}`}
+                style={[
+                  styles.row,
+                  alt ? styles.rowAlt : {},
+                  isLast ? { borderBottomWidth: 0 } : {},
+                ]}
+              >
+                <Text style={[styles.cellKey, alt ? styles.cellKeyAlt : {}]}>{k}</Text>
+                <Text style={styles.cellValue}>{v || "—"}</Text>
+              </View>
+            );
+          })}
+        </View>
+      </Page>
+
+      {/* Document index */}
+      <Page size="A4" style={styles.page}>
+        <PageBorder styles={styles} />
+
+        <View style={styles.indexTitleBlock}>
+          <Text style={styles.docTitle}>Document Index</Text>
+          <Text style={styles.docSubtitle}>
+            Checklist of documents included in this submittal package.
+          </Text>
+        </View>
+
+        <View style={styles.table}>
+          <View style={styles.indexHeader}>
+            <Text style={[styles.indexHeaderCell, styles.indexSno]}>No.</Text>
+            <Text style={[styles.indexHeaderCell, styles.indexDesc]}>Description</Text>
+            <Text style={[styles.indexHeaderCell, styles.indexYN]}>Yes</Text>
+            <Text style={[styles.indexHeaderCell, styles.indexYN]}>No</Text>
+            <Text style={[styles.indexHeaderCell, styles.indexYN]}>N/A</Text>
+            <Text style={[styles.indexHeaderCell, styles.indexRemarks]}>Remarks</Text>
+          </View>
+
+          {attachments.length === 0 ? (
+            <View style={[styles.indexRow, { borderBottomWidth: 0 }]}>
+              <Text style={styles.emptyIndex}>No attachments added.</Text>
+            </View>
+          ) : (
+            attachments.map((a, i) => {
+              const yes = a.status === "attached";
+              const na = a.status === "na";
+              const no = !yes && !na;
+              const alt = i % 2 === 1;
+              return (
+                <View
+                  key={a.id}
+                  style={[
+                    styles.indexRow,
+                    alt ? styles.rowAlt : {},
+                    i === attachments.length - 1 ? { borderBottomWidth: 0 } : {},
+                  ]}
+                >
+                  <Text style={[styles.indexCell, styles.indexSno]}>{i + 1}</Text>
+                  <Text style={[styles.indexCell, styles.indexDesc]}>{a.name || "—"}</Text>
+                  <StatusMark active={yes} styles={styles} />
+                  <StatusMark active={no} styles={styles} />
+                  <StatusMark active={na} styles={styles} />
+                  <Text style={[styles.indexCell, styles.indexRemarks]} />
+                </View>
+              );
+            })
+          )}
+        </View>
+      </Page>
+
+      {/* Heading pages for each attachment */}
+      {attachments.map((a) => (
+        <Page key={a.id} size="A4" style={styles.page}>
+          <PageBorder styles={styles} />
+          <Text style={styles.headingPageTitle}>{a.name || "Untitled"}</Text>
+          <View style={styles.headingRule} />
+        </Page>
+      ))}
+    </Document>
+  );
+}
+
+/** Stamp final page numbers after all attachments are merged in. */
+async function stampPageNumbers(doc: PDFDocument) {
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const total = doc.getPageCount();
+  const size = 8.5;
+  const color = rgb(91 / 255, 107 / 255, 124 / 255);
+
+  for (let i = 0; i < total; i++) {
+    const page = doc.getPage(i);
+    const { width } = page.getSize();
+    const text = `Page ${i + 1} of ${total}`;
+    const textWidth = font.widthOfTextAtSize(text, size);
+    page.drawText(text, {
+      x: Math.max(24, width - 42 - textWidth),
+      y: 22,
+      size,
+      font,
+      color,
+    });
+  }
+}
+
+export async function generateSubmittalPdf({
+  projectDetails,
+  attachments,
+}: {
+  projectDetails: ProjectDetailRow[];
+  attachments: AttachmentRow[];
+}): Promise<Uint8Array> {
+  await ensurePdfFonts();
+  const pdfStyles = createPdfStyles();
+
+  const logoDataUrl = await fetchLogoDataUrl();
+
+  // 1) Render base pages (cover + index + headings) using react-pdf
+  const baseBlob = await pdf(
+    <BaseSubmittalDoc
+      logoDataUrl={logoDataUrl}
+      projectDetails={projectDetails}
+      attachments={attachments}
+      styles={pdfStyles}
+    />,
+  ).toBlob();
+
+  const baseBytes = new Uint8Array(await baseBlob.arrayBuffer());
+  const baseDoc = await PDFDocument.load(baseBytes, { ignoreEncryption: true });
+  const outDoc = await PDFDocument.create();
+
+  // Copy cover + index (first 2 pages)
+  const basePages = await outDoc.copyPages(baseDoc, [0, 1].filter((i) => i < baseDoc.getPageCount()));
+  basePages.forEach((p) => outDoc.addPage(p));
+
+  // 2) For each attachment: add its heading page, then append its document pages if attached
+  for (let i = 0; i < attachments.length; i++) {
+    const headingPageIndex = 2 + i;
+    if (headingPageIndex < baseDoc.getPageCount()) {
+      const [heading] = await outDoc.copyPages(baseDoc, [headingPageIndex]);
+      outDoc.addPage(heading);
+    }
+
+    const a = attachments[i];
+    if (a.status !== "attached") continue;
+
+    const file = await getFile(a.id);
+    if (!file) continue;
+    if (file.type !== "application/pdf") continue;
+
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    await appendPdfPages(outDoc, bytes);
+  }
+
+  // 3) Number every page using the final total (includes attachment content).
+  await stampPageNumbers(outDoc);
+
+  return await outDoc.save();
+}
