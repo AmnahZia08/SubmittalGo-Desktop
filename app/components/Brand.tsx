@@ -1,5 +1,5 @@
 /**
- * Submittal Go brand mark used across auth and app shells.
+ * Submittal Go brand mark used across app shells.
  */
 import Link from "next/link";
 

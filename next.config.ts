@@ -1,7 +1,5 @@
 import type { NextConfig } from "next";
 
-const nextConfig: NextConfig = {
-  serverExternalPackages: ["@libsql/client", "@simplewebauthn/server"],
-};
+const nextConfig: NextConfig = {};
 
 export default nextConfig;

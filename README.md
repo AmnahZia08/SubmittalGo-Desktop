@@ -2,7 +2,7 @@
 
 Desktop edition of [Submittal Go](../SubmittalGo), packaged with **Electron**.
 
-The product flows match the web app (submittals, custom submittal, attachments, company documents, auth). The intentional difference is **PDF text editing**, which uses native desktop capabilities:
+The product flows match the web app (submittals, custom submittal, attachments, company documents). The intentional difference is **PDF text editing**, which uses native desktop capabilities:
 
 - **Open PDF…** / **Save to disk…** via system file dialogs
 - **System font list** for live preview
@@ -19,9 +19,6 @@ The product flows match the web app (submittals, custom submittal, attachments, 
 ```bash
 cd ~/Documents/SubmittalGo-Desktop
 cp .env.example .env
-# Edit .env — for local Electron use localhost:3010 for WebAuthn:
-#   WEBAUTHN_RP_ID=localhost
-#   WEBAUTHN_ORIGIN=http://localhost:3010
 npm install
 ```
 
@@ -49,10 +46,6 @@ npm run dev:web
 | `app/lib/desktop/bridge.ts` | Typed desktop API helpers |
 | `app/pdf-edit/page.tsx` | PDF editor (desktop-enhanced) |
 | `public/company-documents/` | Bundled company PDFs |
-
-## Auth notes
-
-Passkeys still work when the UI is served from `http://localhost:3010` with matching `WEBAUTHN_*` env vars. The optional env test-user password login also works the same as the web app.
 
 ## Packaging (later)
 

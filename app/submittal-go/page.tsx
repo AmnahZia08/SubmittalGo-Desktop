@@ -17,12 +17,21 @@ import { AttachmentThumb } from "../components/AttachmentThumb";
 import { PdfThumb } from "../components/PdfThumb";
 import { EditIcon, TrashIcon } from "../components/ActionIcons";
 import { SubmittalLivePreview } from "../components/SubmittalLivePreview";
-import { AuthChecking, useRequireSession } from "../lib/auth/useRequireSession";
 import {
   fetchCompanyDocuments,
   loadCompanyDocument,
   type CompanyDocument,
 } from "../lib/companyDocuments";
+
+function PageLoading() {
+  return (
+    <div className="sg-page">
+      <div className="sg-shell flex flex-1 items-center justify-center">
+        <div className="sg-checking text-sm text-[var(--sg-muted)]">Loading…</div>
+      </div>
+    </div>
+  );
+}
 
 const ATTACHMENTS_STORAGE_KEY = "sm_attachments_v1";
 const PROJECT_DETAILS_STORAGE_KEY = "sm_project_details_v1";
@@ -31,6 +40,70 @@ type ProjectDetailRowState = ProjectDetailRow & { id: string };
 
 function newDetailRow(): ProjectDetailRowState {
   return { id: crypto.randomUUID(), label: "", value: "" };
+}
+
+function parseAttachments(raw: string | null): AttachmentRow[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+
+    return parsed.flatMap((row: unknown) => {
+      if (!row || typeof row !== "object") return [];
+      const r = row as Record<string, unknown>;
+      const id =
+        typeof r.id === "string" && r.id.trim().length > 0 ? r.id : crypto.randomUUID();
+      const name = typeof r.name === "string" ? r.name : "";
+      const status: AttachmentRow["status"] = r.status === "na" ? "na" : "attached";
+
+      const storedFileName =
+        typeof r.storedFileName === "string" ? r.storedFileName : undefined;
+      const storedFileType =
+        typeof r.storedFileType === "string" ? r.storedFileType : undefined;
+      const storedFileSize =
+        typeof r.storedFileSize === "number" ? r.storedFileSize : undefined;
+      const storedFileLastModified =
+        typeof r.storedFileLastModified === "number"
+          ? r.storedFileLastModified
+          : undefined;
+
+      return [
+        {
+          id,
+          name,
+          status,
+          storedFileName,
+          storedFileType,
+          storedFileSize,
+          storedFileLastModified,
+        } satisfies AttachmentRow,
+      ];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function parseProjectDetails(raw: string | null): ProjectDetailRowState[] {
+  if (!raw) return [newDetailRow()];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [newDetailRow()];
+
+    const rows = parsed.flatMap((row: unknown) => {
+      if (!row || typeof row !== "object") return [];
+      const r = row as Record<string, unknown>;
+      const id =
+        typeof r.id === "string" && r.id.trim().length > 0 ? r.id : crypto.randomUUID();
+      const label = typeof r.label === "string" ? r.label : "";
+      const value = typeof r.value === "string" ? r.value : "";
+      return [{ id, label, value } satisfies ProjectDetailRowState];
+    });
+
+    return rows.length > 0 ? rows : [newDetailRow()];
+  } catch {
+    return [newDetailRow()];
+  }
 }
 
 async function mergeSelectedFiles(files: FileList | File[]): Promise<File | null> {
@@ -59,62 +132,19 @@ async function mergeSelectedFiles(files: FileList | File[]): Promise<File | null
 
 export default function SubmittalMakerPage() {
   return (
-    <Suspense fallback={<AuthChecking />}>
+    <Suspense fallback={<PageLoading />}>
       <SubmittalMakerInner />
     </Suspense>
   );
 }
 
 function SubmittalMakerInner() {
-  const { session, checking, logout } = useRequireSession();
   const searchParams = useSearchParams();
   const router = useRouter();
+  const [hydrated, setHydrated] = useState(false);
   const [thumbRevisions, setThumbRevisions] = useState<Record<string, number>>({});
 
-  const [attachments, setAttachments] = useState<AttachmentRow[]>(() => {
-    try {
-      const raw = localStorage.getItem(ATTACHMENTS_STORAGE_KEY);
-      if (!raw) return [];
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-
-      return parsed.flatMap((row: unknown) => {
-        if (!row || typeof row !== "object") return [];
-        const r = row as Record<string, unknown>;
-        const id =
-          typeof r.id === "string" && r.id.trim().length > 0
-            ? r.id
-            : crypto.randomUUID();
-        const name = typeof r.name === "string" ? r.name : "";
-        const status: AttachmentRow["status"] = r.status === "na" ? "na" : "attached";
-
-        const storedFileName =
-          typeof r.storedFileName === "string" ? r.storedFileName : undefined;
-        const storedFileType =
-          typeof r.storedFileType === "string" ? r.storedFileType : undefined;
-        const storedFileSize =
-          typeof r.storedFileSize === "number" ? r.storedFileSize : undefined;
-        const storedFileLastModified =
-          typeof r.storedFileLastModified === "number"
-            ? r.storedFileLastModified
-            : undefined;
-
-        return [
-          {
-            id,
-            name,
-            status,
-            storedFileName,
-            storedFileType,
-            storedFileSize,
-            storedFileLastModified,
-          } satisfies AttachmentRow,
-        ];
-      });
-    } catch {
-      return [];
-    }
-  });
+  const [attachments, setAttachments] = useState<AttachmentRow[]>([]);
   const [isAddingAttachment, setIsAddingAttachment] = useState(false);
   const [addingAfterId, setAddingAfterId] = useState<string | null>(null);
   const [newAttachmentName, setNewAttachmentName] = useState("");
@@ -122,36 +152,23 @@ function SubmittalMakerInner() {
   const [newAttachmentFile, setNewAttachmentFile] = useState<File | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
 
-  const [projectDetails, setProjectDetails] = useState<ProjectDetailRowState[]>(() => {
-    try {
-      const raw = localStorage.getItem(PROJECT_DETAILS_STORAGE_KEY);
-      if (!raw) return [newDetailRow()];
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [newDetailRow()];
-
-      const rows = parsed.flatMap((row: unknown) => {
-        if (!row || typeof row !== "object") return [];
-        const r = row as Record<string, unknown>;
-        const id =
-          typeof r.id === "string" && r.id.trim().length > 0 ? r.id : crypto.randomUUID();
-        const label = typeof r.label === "string" ? r.label : "";
-        const value = typeof r.value === "string" ? r.value : "";
-        return [{ id, label, value } satisfies ProjectDetailRowState];
-      });
-
-      return rows.length > 0 ? rows : [newDetailRow()];
-    } catch {
-      return [newDetailRow()];
-    }
-  });
+  const [projectDetails, setProjectDetails] = useState<ProjectDetailRowState[]>([]);
 
   useEffect(() => {
+    setAttachments(parseAttachments(localStorage.getItem(ATTACHMENTS_STORAGE_KEY)));
+    setProjectDetails(parseProjectDetails(localStorage.getItem(PROJECT_DETAILS_STORAGE_KEY)));
+    setHydrated(true);
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
     localStorage.setItem(ATTACHMENTS_STORAGE_KEY, JSON.stringify(attachments));
-  }, [attachments]);
+  }, [attachments, hydrated]);
 
   useEffect(() => {
+    if (!hydrated) return;
     localStorage.setItem(PROJECT_DETAILS_STORAGE_KEY, JSON.stringify(projectDetails));
-  }, [projectDetails]);
+  }, [projectDetails, hydrated]);
 
   function bumpThumbRevision(fileId: string) {
     setThumbRevisions((prev) => ({
@@ -200,10 +217,6 @@ function SubmittalMakerInner() {
         .join("|"),
     [thumbRevisions],
   );
-
-  if (checking || !session) {
-    return <AuthChecking />;
-  }
 
   async function saveNewAttachment() {
     const name = newAttachmentName.trim();
@@ -260,6 +273,10 @@ function SubmittalMakerInner() {
     await deleteFile(id);
   }
 
+  if (!hydrated) {
+    return <PageLoading />;
+  }
+
   return (
     <div className="sg-page">
       <div className="sg-shell sg-shell-fluid flex min-h-0 flex-1 flex-col">
@@ -271,9 +288,6 @@ function SubmittalMakerInner() {
               <Link href="/custom-submittal" className="sg-btn sg-btn-secondary h-10">
                 Custom submittal
               </Link>
-              <button type="button" onClick={logout} className="sg-btn sg-btn-primary h-10">
-                Log out
-              </button>
             </div>
           </div>
 

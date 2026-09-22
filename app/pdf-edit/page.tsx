@@ -4,7 +4,6 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { useRouter, useSearchParams } from "next/navigation";
 import { BrandMark } from "../components/Brand";
 import { PdfThumb, ensurePdfWorker } from "../components/PdfThumb";
-import { AuthChecking, useRequireSession } from "../lib/auth/useRequireSession";
 import { getFile, putFile } from "../lib/fileStore";
 import {
   applyTextOverlaysToPdf,
@@ -32,6 +31,15 @@ import {
   isDesktopApp,
 } from "../lib/desktop/bridge";
 
+function PageLoading() {
+  return (
+    <div className="sg-page">
+      <div className="sg-shell flex flex-1 items-center justify-center">
+        <div className="sg-checking text-sm text-[var(--sg-muted)]">Loading…</div>
+      </div>
+    </div>
+  );
+}
 const PREVIEW_WIDTH = 520;
 const FONT_SIZES = [10, 12, 14, 16, 18, 24, 32];
 const COLORS = ["#102033", "#0f766e", "#b42318", "#1d4ed8", "#ffffff"];
@@ -168,7 +176,7 @@ function newOverlay(page: number, centerX: number, centerY: number): TextOverlay
 
 export default function PdfEditPage() {
   return (
-    <Suspense fallback={<AuthChecking />}>
+    <Suspense fallback={<PageLoading />}>
       <PdfEditInner />
     </Suspense>
   );
@@ -180,7 +188,6 @@ export default function PdfEditPage() {
  * Does not rewrite embedded PDF text operators.
  */
 function PdfEditInner() {
-  const { session, checking } = useRequireSession();
   const router = useRouter();
   const searchParams = useSearchParams();
 
@@ -694,8 +701,6 @@ function PdfEditInner() {
   function cancel() {
     router.push(returnTo);
   }
-
-  if (checking || !session) return <AuthChecking />;
 
   return (
     <div className="sg-page !overflow-y-auto">

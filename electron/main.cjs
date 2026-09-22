@@ -52,7 +52,7 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-/** User data folder for local PDF scratch / auth DB mirrors. */
+/** User data folder for local PDF scratch. */
 ipcMain.handle("desktop:getUserDataPath", () => app.getPath("userData"));
 
 ipcMain.handle("desktop:openPdf", async () => {

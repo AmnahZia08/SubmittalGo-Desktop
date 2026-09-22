@@ -1,17 +1,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { NextResponse, type NextRequest } from "next/server";
-import { isSession, jsonError, requireSession } from "@/app/lib/auth/http";
+import { NextResponse } from "next/server";
 import { toCompanyDocument } from "@/app/lib/companyDocuments";
 
 export const dynamic = "force-dynamic";
 
 /** Lists every document in `public/company-documents` for the attachment dropdowns. */
-export async function GET(request: NextRequest) {
+export async function GET() {
   try {
-    const session = await requireSession(request);
-    if (!isSession(session)) return session;
-
     const dir = path.join(process.cwd(), "public", "company-documents");
     let entries: string[] = [];
     try {
@@ -27,6 +23,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({ ok: true as const, documents });
   } catch (error) {
-    return jsonError(error);
+    const message = error instanceof Error ? error.message : "Failed to list company documents.";
+    return NextResponse.json({ ok: false as const, message }, { status: 500 });
   }
 }

@@ -8,7 +8,6 @@ import { BrandMark } from "../components/Brand";
 import { PdfThumb } from "../components/PdfThumb";
 import { EditIcon, TrashIcon } from "../components/ActionIcons";
 import { CustomSubmittalLivePreview } from "../components/CustomSubmittalLivePreview";
-import { AuthChecking, useRequireSession } from "../lib/auth/useRequireSession";
 import {
   fetchCompanyDocuments,
   loadCompanyDocument,
@@ -19,6 +18,15 @@ import { mergePdfFiles, PdfPageAppender } from "../lib/pdf/appendPdfPages";
 import { compressPdfUnderMaxBytes } from "../lib/pdf/compressPdf";
 import { openPdfEditTab, subscribePdfEditSaved } from "../lib/pdf/pdfEditNav";
 
+function PageLoading() {
+  return (
+    <div className="sg-page">
+      <div className="sg-shell flex flex-1 items-center justify-center">
+        <div className="sg-checking text-sm text-[var(--sg-muted)]">Loading…</div>
+      </div>
+    </div>
+  );
+}
 const CUSTOM_STORAGE_KEY = "cs_submittal_v1";
 
 type PageNode = {
@@ -314,14 +322,13 @@ function UploadModal({
 
 export default function CustomSubmittalPage() {
   return (
-    <Suspense fallback={<AuthChecking />}>
+    <Suspense fallback={<PageLoading />}>
       <CustomSubmittalInner />
     </Suspense>
   );
 }
 
 function CustomSubmittalInner() {
-  const { session, checking } = useRequireSession();
   const searchParams = useSearchParams();
   const router = useRouter();
   const [templateFile, setTemplateFile] = useState<File | null>(null);
@@ -608,12 +615,8 @@ function CustomSubmittalInner() {
     await Promise.all([...storeIds].map((id) => deleteFile(id).catch(() => undefined)));
   }
 
-  if (checking || !session) {
-    return <AuthChecking />;
-  }
-
   if (!hydrated) {
-    return <AuthChecking />;
+    return <PageLoading />;
   }
 
   return (
