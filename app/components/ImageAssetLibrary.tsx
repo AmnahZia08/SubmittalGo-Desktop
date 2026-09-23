@@ -78,28 +78,26 @@ export function ImageAssetLibrary({ kind, title, onSelect, disabled = false }: P
 
   return (
     <div>
-      <div className="flex items-end justify-between gap-2">
-        <div className="sg-label mb-0">{title}</div>
-        <div>
-          <label
-            htmlFor={inputId}
-            className={`sg-btn sg-btn-secondary h-6 cursor-pointer px-2 text-[11px] leading-none ${
-              locked ? "pointer-events-none opacity-50" : ""
-            }`}
-          >
-            Upload
-          </label>
-          <input
-            id={inputId}
-            ref={inputRef}
-            type="file"
-            accept="image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif"
-            multiple
-            className="hidden"
-            disabled={locked}
-            onChange={(e) => void handleAdd(e.target.files)}
-          />
-        </div>
+      <div className="flex w-full items-center justify-between gap-3">
+        <div className="sg-label mb-0 min-w-0 flex-1">{title}</div>
+        <label
+          htmlFor={inputId}
+          className={`ml-auto inline-flex h-5 shrink-0 cursor-pointer items-center rounded-md border border-[var(--sg-line)] bg-white/80 px-1.5 text-[10px] font-semibold leading-none text-[var(--sg-ink)] transition-colors hover:bg-black/[0.04] ${
+            locked ? "pointer-events-none opacity-50" : ""
+          }`}
+        >
+          Upload
+        </label>
+        <input
+          id={inputId}
+          ref={inputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif"
+          multiple
+          className="hidden"
+          disabled={locked}
+          onChange={(e) => void handleAdd(e.target.files)}
+        />
       </div>
       <p className="mt-1 text-[11px] leading-snug text-[var(--sg-muted)]">
         PNG recommended (keeps transparency). JPEG/WebP also work. Click a thumbnail to place it.
