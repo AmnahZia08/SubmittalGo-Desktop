@@ -124,47 +124,6 @@ ipcMain.handle("desktop:readFontFile", async (_event, fontPath) => {
   }
 });
 
-ipcMain.handle("desktop:listCompanyDocuments", async () => {
-  const dir = path.join(app.getAppPath(), "public", "company-documents");
-  try {
-    const entries = await fs.readdir(dir);
-    const docs = entries
-      .filter((name) => name.toLowerCase().endsWith(".pdf"))
-      .sort((a, b) => a.localeCompare(b))
-      .map((fileName) => ({
-        fileName,
-        label: fileName
-          .replace(/\.pdf$/i, "")
-          .replace(/[-_]+/g, " ")
-          .replace(/\b\w/g, (c) => c.toUpperCase()),
-        path: path.join(dir, fileName),
-      }));
-    return { ok: true, docs };
-  } catch {
-    return { ok: true, docs: [] };
-  }
-});
-
-ipcMain.handle("desktop:readCompanyDocument", async (_event, fileName) => {
-  if (typeof fileName !== "string" || fileName.includes("..") || fileName.includes("/") || fileName.includes("\\")) {
-    return { ok: false, message: "Invalid document name." };
-  }
-  const filePath = path.join(app.getAppPath(), "public", "company-documents", fileName);
-  try {
-    const buf = await fs.readFile(filePath);
-    return {
-      ok: true,
-      name: fileName,
-      dataBase64: buf.toString("base64"),
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      message: err instanceof Error ? err.message : "Failed to read document.",
-    };
-  }
-});
-
 ipcMain.handle("desktop:openFont", async () => {
   const result = await dialog.showOpenDialog(mainWindow ?? undefined, {
     title: "Choose a font file to embed",

@@ -2,15 +2,16 @@
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { BrandMark } from "../components/Brand";
-import { PdfThumb, ensurePdfWorker } from "../components/PdfThumb";
-import { getFile, putFile } from "../lib/fileStore";
 import {
   applyTextOverlaysToPdf,
   fitOverlayBoxToText,
-  OVERLAY_FONTS,
+  isImageOverlay,
   overlayFontCss,
+  overlayHasBurnContent,
+  OVERLAY_FONTS,
   resolveOverlayFontId,
+  resolveOverlayKind,
+  resolveOverlayRotation,
   resolveOverlayTextAlign,
   type OverlayFontId,
   type OverlayTextAlign,
@@ -30,7 +31,14 @@ import {
   getDesktopApi,
   isDesktopApp,
 } from "../lib/desktop/bridge";
-
+import {
+  measurePngBase64,
+  type ImageAsset,
+} from "../lib/imageAssets";
+import { ImageAssetLibrary } from "../components/ImageAssetLibrary";
+import { BrandMark } from "../components/Brand";
+import { PdfThumb, ensurePdfWorker } from "../components/PdfThumb";
+import { getFile, putFile } from "../lib/fileStore";
 function PageLoading() {
   return (
     <div className="sg-page">
@@ -110,7 +118,23 @@ function AlignRightIcon() {
 
 type DragMode =
   | { type: "move"; id: string; offsetX: number; offsetY: number }
-  | { type: "resize"; id: string; startX: number; startY: number; origW: number; origH: number };
+  | { type: "resize"; id: string; startX: number; startY: number; origW: number; origH: number }
+  | {
+      type: "rotate";
+      id: string;
+      centerX: number;
+      centerY: number;
+      startRotation: number;
+      startPointerAngle: number;
+    };
+
+function pointerAngleDeg(cx: number, cy: number, x: number, y: number): number {
+  return (Math.atan2(y - cy, x - cx) * 180) / Math.PI;
+}
+
+function normalizeDegrees(value: number): number {
+  return ((value % 360) + 360) % 360;
+}
 
 function cloneOverlays(list: TextOverlay[]): TextOverlay[] {
   return list.map((o) => ({ ...o }));
@@ -119,7 +143,11 @@ function cloneOverlays(list: TextOverlay[]): TextOverlay[] {
 /** Text/style only — untouched drafts discard even after a tiny nudge. */
 function overlayContentEqual(a: TextOverlay, b: TextOverlay): boolean {
   return (
+    resolveOverlayKind(a) === resolveOverlayKind(b) &&
     a.text === b.text &&
+    a.dateText === b.dateText &&
+    a.imageBase64 === b.imageBase64 &&
+    a.imageMime === b.imageMime &&
     a.fontSize === b.fontSize &&
     resolveOverlayFontId(a) === resolveOverlayFontId(b) &&
     a.color === b.color &&
@@ -138,7 +166,8 @@ function overlayGeometryEqual(a: TextOverlay, b: TextOverlay): boolean {
     a.x === b.x &&
     a.y === b.y &&
     a.boxW === b.boxW &&
-    a.boxH === b.boxH
+    a.boxH === b.boxH &&
+    resolveOverlayRotation(a) === resolveOverlayRotation(b)
   );
 }
 
@@ -171,6 +200,56 @@ function newOverlay(page: number, centerX: number, centerY: number): TextOverlay
     textAlign: "left",
     borderWidth: 0,
     borderColor: "#102033",
+    kind: "text",
+  };
+}
+
+async function newImageOverlay(
+  kind: "signature" | "stamp",
+  asset: ImageAsset,
+  page: number,
+  pageWidth: number,
+  pageHeight: number,
+  dateText = "",
+): Promise<TextOverlay> {
+  const size = await measurePngBase64(asset.dataBase64);
+  const targetW = kind === "stamp" ? 0.18 : 0.28;
+  const aspect = size.height / Math.max(1, size.width);
+  // Convert pixel aspect into normalized page fractions.
+  let boxW = targetW;
+  let boxH = boxW * aspect * (pageWidth / Math.max(1, pageHeight));
+  if (boxH > 0.22) {
+    boxH = 0.22;
+    boxW = boxH / aspect / (pageWidth / Math.max(1, pageHeight));
+  }
+  // Leave room under signatures for an optional date line.
+  if (kind === "signature") {
+    boxH = Math.min(0.28, boxH * 1.22);
+  }
+  const centerX = 0.5;
+  const centerY = 0.62;
+  return {
+    id: crypto.randomUUID(),
+    page,
+    x: Math.min(0.98 - boxW, Math.max(0.01, centerX - boxW / 2)),
+    y: Math.min(0.98 - boxH, Math.max(0.01, centerY - boxH / 2)),
+    boxW,
+    boxH,
+    text: "",
+    fontSize: kind === "signature" ? 11 : 14,
+    fontFamily: "helvetica",
+    color: "#102033",
+    backgroundColor: undefined,
+    bold: false,
+    italic: false,
+    underline: false,
+    textAlign: "center",
+    borderWidth: 0,
+    borderColor: "#102033",
+    kind,
+    imageBase64: asset.dataBase64,
+    imageMime: "image/png",
+    dateText: kind === "signature" ? dateText : undefined,
   };
 }
 
@@ -415,6 +494,7 @@ function PdfEditInner() {
     const draft = draftBaselineRef.current;
     if (!draft || draft.id === exceptId) return;
     draftBaselineRef.current = null;
+    if (isImageOverlay(draft)) return;
     const current = overlaysRef.current.find((o) => o.id === draft.id);
     if (!current || !overlayDraftUnchanged(current, draft)) return;
     setOverlays((prev) => prev.filter((o) => o.id !== draft.id));
@@ -434,6 +514,21 @@ function PdfEditInner() {
     const overlay = newOverlay(page, 0.5, 0.45);
     setOverlays((prev) => [...prev, overlay]);
     selectOverlay(overlay.id, overlay);
+  }
+
+  async function placeImageAsset(kind: "signature" | "stamp", asset: ImageAsset) {
+    const overlay = await newImageOverlay(
+      kind,
+      asset,
+      page,
+      pageSize.width,
+      pageSize.height,
+      "",
+    );
+    pushHistory();
+    setOverlays((prev) => [...prev, overlay]);
+    // Don't mark as draft — images are intentional even before move/resize.
+    selectOverlay(overlay.id);
   }
 
   function stageNormPoint(e: { clientX: number; clientY: number }) {
@@ -542,6 +637,29 @@ function PdfEditInner() {
     stage.setPointerCapture?.(e.pointerId);
   }
 
+  function beginRotate(e: React.PointerEvent, overlay: TextOverlay) {
+    e.stopPropagation();
+    e.preventDefault();
+    selectOverlay(overlay.id);
+    dragStartSnapshot.current = cloneOverlays(overlaysRef.current);
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    const pointerX = (e.clientX - rect.left) / rect.width;
+    const pointerY = (e.clientY - rect.top) / rect.height;
+    const centerX = overlay.x + overlay.boxW / 2;
+    const centerY = overlay.y + overlay.boxH / 2;
+    setDrag({
+      type: "rotate",
+      id: overlay.id,
+      centerX,
+      centerY,
+      startRotation: resolveOverlayRotation(overlay),
+      startPointerAngle: pointerAngleDeg(centerX, centerY, pointerX, pointerY),
+    });
+    stage.setPointerCapture?.(e.pointerId);
+  }
+
   function onStagePointerMove(e: React.PointerEvent<HTMLDivElement>) {
     if (!stageRef.current) return;
 
@@ -575,6 +693,17 @@ function PdfEditInner() {
             y: Math.min(0.98 - o.boxH, Math.max(0.01, y - drag.offsetY)),
           };
         }),
+      );
+      return;
+    }
+
+    if (drag.type === "rotate") {
+      const angle = pointerAngleDeg(drag.centerX, drag.centerY, x, y);
+      const next = normalizeDegrees(
+        drag.startRotation + (angle - drag.startPointerAngle),
+      );
+      setOverlays((prev) =>
+        prev.map((o) => (o.id === drag.id ? { ...o, rotation: next } : o)),
       );
       return;
     }
@@ -632,8 +761,8 @@ function PdfEditInner() {
         setSelectedId(null);
       }
     }
-    // Also drop any empty-text overlays that would burn as blank covers.
-    toSave = toSave.filter((o) => o.text.trim().length > 0);
+    // Drop empty text overlays; keep signatures/stamps.
+    toSave = toSave.filter(overlayHasBurnContent);
     setSaving(true);
     try {
       const { file: edited, stillOverLimit } = await applyTextOverlaysToPdf(
@@ -835,6 +964,12 @@ function PdfEditInner() {
                     const borderW = overlay.borderWidth ?? 0;
                     const isSelected = selectedId === overlay.id;
                     const multiLine = overlay.text.includes("\n");
+                    const image = isImageOverlay(overlay);
+                    const dateLabel =
+                      resolveOverlayKind(overlay) === "signature"
+                        ? overlay.dateText?.trim() || ""
+                        : "";
+                    const rotation = resolveOverlayRotation(overlay);
                     return (
                       <div
                         key={overlay.id}
@@ -854,7 +989,7 @@ function PdfEditInner() {
                           height: `${overlay.boxH * 100}%`,
                           color: overlay.color,
                           fontSize: previewFont,
-                          fontFamily: overlayFontCss(overlay),
+                          fontFamily: image ? "Helvetica, Arial, sans-serif" : overlayFontCss(overlay),
                           fontWeight: overlay.bold ? 700 : 400,
                           fontStyle: overlay.italic ? "italic" : "normal",
                           textDecoration: overlay.underline ? "underline" : "none",
@@ -872,15 +1007,40 @@ function PdfEditInner() {
                           borderColor: overlay.borderColor || "#102033",
                           boxSizing: "border-box",
                           borderRadius: 0,
+                          transform: rotation ? `rotate(${rotation}deg)` : undefined,
+                          transformOrigin: "center center",
                         }}
                       >
-                        {overlay.text}
+                        {image && overlay.imageBase64 ? (
+                          <div className="flex h-full w-full flex-col">
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={`data:${overlay.imageMime ?? "image/png"};base64,${overlay.imageBase64}`}
+                              alt=""
+                              draggable={false}
+                              className="min-h-0 w-full flex-1 object-contain object-top"
+                              style={{
+                                maxHeight: dateLabel ? "78%" : "100%",
+                              }}
+                            />
+                            {dateLabel ? (
+                              <div
+                                className="shrink-0 truncate text-center leading-tight"
+                                style={{ fontSize: previewFont }}
+                              >
+                                {dateLabel}
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : (
+                          overlay.text
+                        )}
 
                         <button
                           type="button"
-                          aria-label="Delete text"
+                          aria-label="Delete overlay"
                           title="Delete"
-                          className={`absolute -right-2.5 -top-2.5 z-30 flex h-4 w-4 items-center justify-center rounded-full bg-[#dc2626] text-[10px] font-bold leading-none text-white shadow-sm ${
+                          className={`absolute -left-2.5 -top-2.5 z-30 flex h-4 w-4 items-center justify-center rounded-full bg-[#dc2626] text-[10px] font-bold leading-none text-white shadow-sm ${
                             isSelected
                               ? "opacity-100"
                               : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
@@ -893,6 +1053,33 @@ function PdfEditInner() {
                         >
                           ×
                         </button>
+
+                        <div
+                          role="presentation"
+                          title="Rotate"
+                          aria-label="Rotate"
+                          className={`absolute -right-2.5 -top-2.5 z-40 flex h-5 w-5 touch-none cursor-grab items-center justify-center rounded-full border border-[var(--sg-line)] bg-white text-[var(--sg-accent)] shadow-sm ${
+                            drag?.type === "rotate" && drag.id === overlay.id
+                              ? "opacity-100"
+                              : "opacity-0 group-hover:opacity-100"
+                          }`}
+                          onPointerDown={(e) => beginRotate(e, overlay)}
+                        >
+                          <svg
+                            viewBox="0 0 24 24"
+                            width="12"
+                            height="12"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden
+                          >
+                            <path d="M21 12a9 9 0 1 1-3-6.7" />
+                            <path d="M21 3v6h-6" />
+                          </svg>
+                        </div>
 
                         <div
                           role="presentation"
@@ -912,18 +1099,88 @@ function PdfEditInner() {
                   })}
                 </div>
                 <p className="mt-2 text-xs text-[var(--sg-muted)]">
-                  Click highlighted PDF text to edit a line or paragraph. Use Add textbox (or
-                  double-click empty space) for a new box. Unchanged overlays are discarded so the
-                  original PDF text stays. Drag to move, bottom-right corner to resize.
+                  Click PDF text to edit, or Add textbox. Place a signature or stamp from the
+                  sidebar. Drag to move, top-right to rotate, bottom-right to resize.
                 </p>
               </div>
 
               <div className="space-y-4 rounded-[1rem] border border-[var(--sg-line)] bg-white/60 p-4">
-                <div className="sg-section-title">Selected text</div>
+                <div className="sg-section-title">Selected</div>
                 {!selected ? (
                   <p className="text-sm text-[var(--sg-muted)]">
-                    Click text on the page to edit it, or double-click empty space to add a box.
+                    Select an overlay on the page, or place a signature / stamp below.
                   </p>
+                ) : isImageOverlay(selected) ? (
+                  <>
+                    <div className="overflow-hidden rounded-md border border-[var(--sg-line)] bg-[repeating-conic-gradient(#eee_0%_25%,#fff_0%_50%)_50%/8px_8px] p-3">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={`data:${selected.imageMime ?? "image/png"};base64,${selected.imageBase64}`}
+                        alt=""
+                        className="mx-auto max-h-28 object-contain"
+                      />
+                    </div>
+                    <p className="text-xs text-[var(--sg-muted)]">
+                      {resolveOverlayKind(selected) === "stamp"
+                        ? "Company stamp — drag and resize on the page."
+                        : "Signature — drag and resize on the page."}
+                    </p>
+                    {resolveOverlayKind(selected) === "signature" ? (
+                      <div>
+                        <label className="sg-label" htmlFor="signature-date">
+                          Date under signature
+                        </label>
+                        <p className="mt-0.5 text-[11px] text-[var(--sg-muted)]">
+                          Optional. Leave empty to hide the date.
+                        </p>
+                        <div className="mt-1 flex gap-2">
+                          <input
+                            id="signature-date"
+                            type="text"
+                            className="sg-input"
+                            placeholder="e.g. 23 Sep 2026"
+                            value={selected.dateText ?? ""}
+                            onChange={(e) =>
+                              updateSelected({ dateText: e.target.value }, { track: false })
+                            }
+                            onFocus={() => {
+                              textEditBaseline.current = cloneOverlays(overlaysRef.current);
+                            }}
+                            onBlur={() => {
+                              if (textEditBaseline.current) {
+                                setHistory((prev) => [
+                                  ...prev.slice(-(HISTORY_LIMIT - 1)),
+                                  textEditBaseline.current!,
+                                ]);
+                                textEditBaseline.current = null;
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="sg-btn sg-btn-secondary h-11 shrink-0 px-3 text-xs"
+                            onClick={() => {
+                              const today = new Date().toLocaleDateString(undefined, {
+                                day: "numeric",
+                                month: "short",
+                                year: "numeric",
+                              });
+                              updateSelected({ dateText: today });
+                            }}
+                          >
+                            Today
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="sg-btn sg-btn-secondary h-9 w-full text-xs"
+                      onClick={() => deleteOverlay(selected.id)}
+                    >
+                      Remove from page
+                    </button>
+                  </>
                 ) : (
                   <>
                     <div>
@@ -1270,6 +1527,22 @@ function PdfEditInner() {
                     </button>
                   </>
                 )}
+
+                <div className="sg-divider" />
+
+                <ImageAssetLibrary
+                  kind="signature"
+                  title="Signatures"
+                  disabled={saving || !file}
+                  onSelect={(asset) => void placeImageAsset("signature", asset)}
+                />
+
+                <ImageAssetLibrary
+                  kind="stamp"
+                  title="Company stamp"
+                  disabled={saving || !file}
+                  onSelect={(asset) => void placeImageAsset("stamp", asset)}
+                />
               </div>
             </div>
           )}

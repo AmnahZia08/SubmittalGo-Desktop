@@ -1,18 +1,61 @@
 /**
- * Company documents live in `public/company-documents/`.
- * Dropdown labels are derived from filenames: hyphens become spaces, each word is capitalized.
+ * User-managed company document library.
+ * PDFs are stored in IndexedDB on this device and survive app updates.
  */
 
+const DB_NAME = "submittal-company-docs";
+const DB_VERSION = 1;
+const STORE_NAME = "documents";
+
 export type CompanyDocument = {
-  /** Display label, e.g. "Trade License" or "ISO 14001 2027". */
-  label: string;
-  /** Original filename on disk, e.g. "Trade-License.pdf". */
+  id: string;
+  /** Original filename, e.g. "Trade-License.pdf". */
   fileName: string;
-  /** Public URL path used to fetch the file. */
-  path: string;
+  /** Display label derived from the filename. */
+  label: string;
+  addedAt: number;
 };
 
-/** Turn `Trade-License.pdf` / `VAT certificate.pdf` into a readable dropdown label. */
+type CompanyDocumentRecord = CompanyDocument & {
+  file: File;
+};
+
+function openDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME, { keyPath: "id" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function runStore<T>(
+  mode: IDBTransactionMode,
+  run: (store: IDBObjectStore) => IDBRequest<T>,
+): Promise<T> {
+  return openDb().then(
+    (db) =>
+      new Promise<T>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, mode);
+        const store = tx.objectStore(STORE_NAME);
+        const req = run(store);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+        tx.oncomplete = () => db.close();
+        tx.onerror = () => {
+          db.close();
+          reject(tx.error);
+        };
+      }),
+  );
+}
+
+/** Turn `Trade-License.pdf` into a readable dropdown label. */
 export function formatCompanyDocumentLabel(fileName: string): string {
   const base = fileName.replace(/\.pdf$/i, "").trim();
   return base
@@ -23,45 +66,94 @@ export function formatCompanyDocumentLabel(fileName: string): string {
     .join(" ");
 }
 
-export function toCompanyDocument(fileName: string): CompanyDocument {
+function toMeta(record: CompanyDocumentRecord): CompanyDocument {
   return {
-    label: formatCompanyDocumentLabel(fileName),
-    fileName,
-    path: `/company-documents/${encodeURIComponent(fileName)}`,
+    id: record.id,
+    fileName: record.fileName,
+    label: record.label,
+    addedAt: record.addedAt,
   };
 }
 
-export async function fetchCompanyDocuments(): Promise<CompanyDocument[]> {
-  const res = await fetch("/api/company-documents", { cache: "no-store" });
-  const data: unknown = await res.json().catch(() => null);
-  const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : null;
-  if (!res.ok) {
-    throw new Error(
-      typeof obj?.message === "string" ? obj.message : "Failed to load company documents.",
-    );
-  }
-  const list = Array.isArray(obj?.documents) ? obj.documents : [];
-  return list.flatMap((row: unknown) => {
-    if (!row || typeof row !== "object") return [];
-    const r = row as Record<string, unknown>;
-    if (
-      typeof r.label !== "string" ||
-      typeof r.fileName !== "string" ||
-      typeof r.path !== "string"
-    ) {
-      return [];
-    }
-    return [{ label: r.label, fileName: r.fileName, path: r.path } satisfies CompanyDocument];
-  });
+function isPdfFile(file: File): boolean {
+  if (file.type === "application/pdf") return true;
+  return file.name.toLowerCase().endsWith(".pdf");
 }
 
-export async function loadCompanyDocument(doc: CompanyDocument): Promise<File> {
-  const res = await fetch(doc.path);
-  if (!res.ok) throw new Error("Failed to load company document.");
+export async function listCompanyDocuments(): Promise<CompanyDocument[]> {
+  const rows = await runStore<CompanyDocumentRecord[]>("readonly", (store) => store.getAll());
+  return (rows ?? [])
+    .map(toMeta)
+    .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
+}
 
-  const blob = await res.blob();
-  return new File([blob], doc.fileName, {
-    type: "application/pdf",
-    lastModified: Date.now(),
+export async function loadCompanyDocument(id: string): Promise<File> {
+  const row = await runStore<CompanyDocumentRecord | undefined>("readonly", (store) =>
+    store.get(id),
+  );
+  if (!row?.file) throw new Error("Company document not found.");
+  return row.file;
+}
+
+export async function loadCompanyDocuments(ids: string[]): Promise<File[]> {
+  const files: File[] = [];
+  for (const id of ids) {
+    files.push(await loadCompanyDocument(id));
+  }
+  return files;
+}
+
+/**
+ * Add one or more PDFs to the library.
+ * Same filename (case-insensitive) replaces the existing entry.
+ */
+export async function addCompanyDocuments(files: File[]): Promise<CompanyDocument[]> {
+  const pdfs = files.filter(isPdfFile);
+  if (pdfs.length === 0) return [];
+
+  const existing = await runStore<CompanyDocumentRecord[]>("readonly", (store) => store.getAll());
+  const byName = new Map(
+    (existing ?? []).map((row) => [row.fileName.toLowerCase(), row] as const),
+  );
+
+  const added: CompanyDocument[] = [];
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+
+    for (const file of pdfs) {
+      const fileName = file.name.trim() || "document.pdf";
+      const prior = byName.get(fileName.toLowerCase());
+      const id = prior?.id ?? crypto.randomUUID();
+      const record: CompanyDocumentRecord = {
+        id,
+        fileName,
+        label: formatCompanyDocumentLabel(fileName),
+        addedAt: Date.now(),
+        file: new File([file], fileName, {
+          type: "application/pdf",
+          lastModified: file.lastModified || Date.now(),
+        }),
+      };
+      store.put(record);
+      byName.set(fileName.toLowerCase(), record);
+      added.push(toMeta(record));
+    }
+
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error);
+    };
   });
+
+  return added;
+}
+
+export async function removeCompanyDocument(id: string): Promise<void> {
+  await runStore("readwrite", (store) => store.delete(id));
 }

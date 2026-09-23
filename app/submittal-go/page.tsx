@@ -17,12 +17,7 @@ import { AttachmentThumb } from "../components/AttachmentThumb";
 import { PdfThumb } from "../components/PdfThumb";
 import { EditIcon, TrashIcon } from "../components/ActionIcons";
 import { SubmittalLivePreview } from "../components/SubmittalLivePreview";
-import {
-  fetchCompanyDocuments,
-  loadCompanyDocument,
-  type CompanyDocument,
-} from "../lib/companyDocuments";
-
+import { CompanyDocumentsPicker } from "../components/CompanyDocumentsPicker";
 function PageLoading() {
   return (
     <div className="sg-page">
@@ -597,54 +592,27 @@ function AttachmentAddRow({
 }) {
   const fileInputId = useId();
   const [isMerging, setIsMerging] = useState(false);
-  const [companyDocuments, setCompanyDocuments] = useState<CompanyDocument[]>([]);
   const [companyDocKeys, setCompanyDocKeys] = useState<string[]>([]);
   const [isLoadingCompanyDoc, setIsLoadingCompanyDoc] = useState(false);
-  const [isLoadingList, setIsLoadingList] = useState(true);
   const hasFile = !!file;
 
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const docs = await fetchCompanyDocuments();
-        if (!cancelled) setCompanyDocuments(docs);
-      } catch {
-        if (!cancelled) setCompanyDocuments([]);
-      } finally {
-        if (!cancelled) setIsLoadingList(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  async function applyCompanyDocuments(keys: string[]) {
-    setCompanyDocKeys(keys);
-    if (keys.length === 0) {
+  async function applyCompanyDocuments(ids: string[], files: File[]) {
+    setCompanyDocKeys(ids);
+    if (ids.length === 0 || files.length === 0) {
       setFile(null);
       return;
     }
 
-    const docs = keys
-      .map((key) => companyDocuments.find((entry) => entry.fileName === key))
-      .filter((doc): doc is CompanyDocument => Boolean(doc));
-    if (docs.length === 0) return;
-
     try {
       setIsLoadingCompanyDoc(true);
-      const files: File[] = [];
-      for (const doc of docs) {
-        files.push(await loadCompanyDocument(doc));
-      }
       const merged = await mergeSelectedFiles(files);
       setFile(merged);
       setAttached(true);
-      if (docs.length === 1) {
-        setName(docs[0]!.label);
+      if (files.length === 1) {
+        setName(files[0]!.name.replace(/\.pdf$/i, ""));
       } else if (!name.trim()) {
-        setName(`${docs[0]!.label} (+${docs.length - 1})`);
+        const first = files[0]!.name.replace(/\.pdf$/i, "");
+        setName(`${first} (+${files.length - 1})`);
       }
     } catch {
       setFile(null);
@@ -658,47 +626,14 @@ function AttachmentAddRow({
     <div className="mt-4 rounded-[1rem] border border-[var(--sg-line)] bg-white/60 p-4">
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:items-end">
         <div className="sm:col-span-3">
-          <div className="sg-label" id={`${fileInputId}-company-doc-label`}>
-            Company documents
-          </div>
-          <p className="mt-1 text-xs text-[var(--sg-muted)]">
-            Select one or more documents (they will be merged into one attachment).
-          </p>
-          <div
-            role="group"
-            aria-labelledby={`${fileInputId}-company-doc-label`}
-            className="mt-1 max-h-48 min-h-[7rem] w-full space-y-0.5 overflow-y-auto rounded-[0.9rem] border border-[var(--sg-line)] bg-white/70 p-2"
-          >
-            {isLoadingList ? (
-              <div className="px-1 py-1 text-sm text-[var(--sg-muted)]">Loading documents…</div>
-            ) : companyDocuments.length === 0 ? (
-              <div className="px-1 py-1 text-sm text-[var(--sg-muted)]">No company documents</div>
-            ) : (
-              companyDocuments.map((doc) => {
-                const checked = companyDocKeys.includes(doc.fileName);
-                return (
-                  <label
-                    key={doc.fileName}
-                    className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-sm hover:bg-black/[0.03]"
-                  >
-                    <input
-                      type="checkbox"
-                      className="h-4 w-4 shrink-0 accent-[var(--sg-accent)]"
-                      checked={checked}
-                      disabled={isLoadingCompanyDoc}
-                      onChange={(e) => {
-                        const next = e.target.checked
-                          ? [...companyDocKeys, doc.fileName]
-                          : companyDocKeys.filter((k) => k !== doc.fileName);
-                        void applyCompanyDocuments(next);
-                      }}
-                    />
-                    <span className="min-w-0 truncate">{doc.label}</span>
-                  </label>
-                );
-              })
-            )}
-          </div>
+          <CompanyDocumentsPicker
+            selectedIds={companyDocKeys}
+            disabled={isMerging}
+            hint="Select one or more documents (they will be merged into one attachment)."
+            onSelectionChange={(ids, files) => {
+              void applyCompanyDocuments(ids, files);
+            }}
+          />
         </div>
 
         <div className="sm:col-span-2">

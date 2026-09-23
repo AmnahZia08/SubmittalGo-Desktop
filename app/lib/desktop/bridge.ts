@@ -27,13 +27,6 @@ export type DesktopApi = {
     dataBase64?: string;
     message?: string;
   }>;
-  listCompanyDocuments: () => Promise<{
-    ok: boolean;
-    docs: { fileName: string; label: string; path: string }[];
-  }>;
-  readCompanyDocument: (
-    fileName: string,
-  ) => Promise<{ ok: boolean; name?: string; dataBase64?: string; message?: string }>;
   openExternal: (url: string) => Promise<{ ok: boolean }>;
   showItemInFolder: (filePath: string) => Promise<{ ok: boolean }>;
 };

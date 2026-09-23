@@ -11,9 +11,6 @@ contextBridge.exposeInMainWorld("submittalDesktop", {
   listSystemFonts: () => ipcRenderer.invoke("desktop:listSystemFonts"),
   readFontFile: (fontPath) => ipcRenderer.invoke("desktop:readFontFile", fontPath),
   openFont: () => ipcRenderer.invoke("desktop:openFont"),
-  listCompanyDocuments: () => ipcRenderer.invoke("desktop:listCompanyDocuments"),
-  readCompanyDocument: (fileName) =>
-    ipcRenderer.invoke("desktop:readCompanyDocument", fileName),
   openExternal: (url) => ipcRenderer.invoke("desktop:openExternal", url),
   showItemInFolder: (filePath) =>
     ipcRenderer.invoke("desktop:showItemInFolder", filePath),

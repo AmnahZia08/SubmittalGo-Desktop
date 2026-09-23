@@ -8,13 +8,8 @@ import { BrandMark } from "../components/Brand";
 import { PdfThumb } from "../components/PdfThumb";
 import { EditIcon, TrashIcon } from "../components/ActionIcons";
 import { CustomSubmittalLivePreview } from "../components/CustomSubmittalLivePreview";
-import {
-  fetchCompanyDocuments,
-  loadCompanyDocument,
-  type CompanyDocument,
-} from "../lib/companyDocuments";
-import { deleteFile, getFile, putFile } from "../lib/fileStore";
-import { mergePdfFiles, PdfPageAppender } from "../lib/pdf/appendPdfPages";
+import { CompanyDocumentsPicker } from "../components/CompanyDocumentsPicker";
+import { deleteFile, getFile, putFile } from "../lib/fileStore";import { mergePdfFiles, PdfPageAppender } from "../lib/pdf/appendPdfPages";
 import { compressPdfUnderMaxBytes } from "../lib/pdf/compressPdf";
 import { openPdfEditTab, subscribePdfEditSaved } from "../lib/pdf/pdfEditNav";
 
@@ -124,68 +119,22 @@ function UploadModal({
   const fileInputId = useId();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
-  const [companyDocuments, setCompanyDocuments] = useState<CompanyDocument[]>([]);
   const [companyDocKeys, setCompanyDocKeys] = useState<string[]>([]);
-  const [isLoadingCompanyDoc, setIsLoadingCompanyDoc] = useState(false);
-  const [isLoadingList, setIsLoadingList] = useState(false);
 
   useEffect(() => {
     if (!open) {
       setSelectedFiles([]);
       setCompanyDocKeys([]);
-      setIsLoadingCompanyDoc(false);
       if (inputRef.current) inputRef.current.value = "";
       return;
     }
-
-    let cancelled = false;
-    setIsLoadingList(true);
-    void (async () => {
-      try {
-        const docs = await fetchCompanyDocuments();
-        if (!cancelled) setCompanyDocuments(docs);
-      } catch {
-        if (!cancelled) setCompanyDocuments([]);
-      } finally {
-        if (!cancelled) setIsLoadingList(false);
-      }
-    })();
 
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
-      cancelled = true;
       document.body.style.overflow = previousOverflow;
     };
   }, [open]);
-
-  async function applyCompanyDocuments(keys: string[]) {
-    setCompanyDocKeys(keys);
-    if (keys.length === 0) {
-      setSelectedFiles([]);
-      return;
-    }
-
-    const docs = keys
-      .map((key) => companyDocuments.find((entry) => entry.fileName === key))
-      .filter((doc): doc is CompanyDocument => Boolean(doc));
-    if (docs.length === 0) return;
-
-    try {
-      setIsLoadingCompanyDoc(true);
-      const files: File[] = [];
-      for (const doc of docs) {
-        files.push(await loadCompanyDocument(doc));
-      }
-      setSelectedFiles(files);
-      if (inputRef.current) inputRef.current.value = "";
-    } catch {
-      setSelectedFiles([]);
-      setCompanyDocKeys([]);
-    } finally {
-      setIsLoadingCompanyDoc(false);
-    }
-  }
 
   if (!open) return null;
 
@@ -219,53 +168,19 @@ function UploadModal({
         </div>
 
         <div className="mt-5 space-y-4">
-          <div>
-            <div className="sg-label" id={`${fileInputId}-company-doc-label`}>
-              Company documents
-            </div>
-            <p className="mt-1 text-xs text-[var(--sg-muted)]">
-              Select one or more documents.
-            </p>
-            <div
-              role="group"
-              aria-labelledby={`${fileInputId}-company-doc-label`}
-              className="mt-1 max-h-48 min-h-[7rem] w-full space-y-0.5 overflow-y-auto rounded-[0.9rem] border border-[var(--sg-line)] bg-white/70 p-2"
-            >
-              {isLoadingList ? (
-                <div className="px-1 py-1 text-sm text-[var(--sg-muted)]">Loading documents…</div>
-              ) : companyDocuments.length === 0 ? (
-                <div className="px-1 py-1 text-sm text-[var(--sg-muted)]">No company documents</div>
-              ) : (
-                companyDocuments.map((doc) => {
-                  const checked = companyDocKeys.includes(doc.fileName);
-                  return (
-                    <label
-                      key={doc.fileName}
-                      className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-sm hover:bg-black/[0.03]"
-                    >
-                      <input
-                        type="checkbox"
-                        className="h-4 w-4 shrink-0 accent-[var(--sg-accent)]"
-                        checked={checked}
-                        disabled={isBusy || isLoadingCompanyDoc}
-                        onChange={(e) => {
-                          const next = e.target.checked
-                            ? [...companyDocKeys, doc.fileName]
-                            : companyDocKeys.filter((k) => k !== doc.fileName);
-                          void applyCompanyDocuments(next);
-                        }}
-                      />
-                      <span className="min-w-0 truncate">{doc.label}</span>
-                    </label>
-                  );
-                })
-              )}
-            </div>
-          </div>
+          <CompanyDocumentsPicker
+            selectedIds={companyDocKeys}
+            disabled={isBusy}
+            onSelectionChange={(ids, files) => {
+              setCompanyDocKeys(ids);
+              setSelectedFiles(files);
+              if (inputRef.current) inputRef.current.value = "";
+            }}
+          />
 
           <div>
             <label className="sg-label" htmlFor={fileInputId}>
-              Or upload files
+              Or upload files for this insert only
             </label>
             <input
               id={fileInputId}
@@ -281,15 +196,11 @@ function UploadModal({
               }}
             />
             <div className="mt-2 text-xs text-[var(--sg-muted)]">
-              {isLoadingCompanyDoc
-                ? companyDocKeys.length > 1
-                  ? "Loading documents…"
-                  : "Loading document…"
-                : selectedFiles.length > 0
-                  ? `${selectedFiles.length} file${selectedFiles.length === 1 ? "" : "s"} selected${
-                      selectedFiles[0] ? `: ${selectedFiles[0].name}` : ""
-                    }`
-                  : "No document selected"}
+              {selectedFiles.length > 0
+                ? `${selectedFiles.length} file${selectedFiles.length === 1 ? "" : "s"} selected${
+                    selectedFiles[0] ? `: ${selectedFiles[0].name}` : ""
+                  }`
+                : "No document selected"}
             </div>
           </div>
         </div>
@@ -305,7 +216,7 @@ function UploadModal({
           </button>
           <button
             type="button"
-            disabled={isBusy || isLoadingCompanyDoc || selectedFiles.length === 0}
+            disabled={isBusy || selectedFiles.length === 0}
             onClick={async () => {
               if (selectedFiles.length === 0) return;
               await onConfirm(selectedFiles);

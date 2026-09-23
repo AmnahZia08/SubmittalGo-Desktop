@@ -1,0 +1,155 @@
+"use client";
+
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { TrashIcon } from "./ActionIcons";
+import {
+  addImageAssets,
+  assetDataUrl,
+  listImageAssets,
+  removeImageAsset,
+  type ImageAsset,
+  type ImageAssetKind,
+} from "../lib/imageAssets";
+
+type Props = {
+  kind: ImageAssetKind;
+  title: string;
+  /** Called when the user picks an asset to place on the page. */
+  onSelect: (asset: ImageAsset) => void;
+  disabled?: boolean;
+};
+
+export function ImageAssetLibrary({ kind, title, onSelect, disabled = false }: Props) {
+  const inputId = useId();
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [assets, setAssets] = useState<ImageAsset[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      setAssets(await listImageAssets(kind));
+    } catch {
+      setAssets([]);
+      setError("Could not load library.");
+    } finally {
+      setLoading(false);
+    }
+  }, [kind]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  async function handleAdd(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    // FileList is live — snapshot before clearing the input.
+    const selected = Array.from(files);
+    if (inputRef.current) inputRef.current.value = "";
+    setBusy(true);
+    setError(null);
+    try {
+      await addImageAssets(kind, selected);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not add images.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRemove(id: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      await removeImageAsset(id);
+      await refresh();
+    } catch {
+      setError("Could not remove image.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const locked = disabled || busy;
+
+  return (
+    <div>
+      <div className="flex items-end justify-between gap-2">
+        <div className="sg-label mb-0">{title}</div>
+        <div>
+          <label
+            htmlFor={inputId}
+            className={`sg-btn sg-btn-secondary h-6 cursor-pointer px-2 text-[11px] leading-none ${
+              locked ? "pointer-events-none opacity-50" : ""
+            }`}
+          >
+            Upload
+          </label>
+          <input
+            id={inputId}
+            ref={inputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif"
+            multiple
+            className="hidden"
+            disabled={locked}
+            onChange={(e) => void handleAdd(e.target.files)}
+          />
+        </div>
+      </div>
+      <p className="mt-1 text-[11px] leading-snug text-[var(--sg-muted)]">
+        PNG recommended (keeps transparency). JPEG/WebP also work. Click a thumbnail to place it.
+      </p>
+
+      <div className="mt-2 max-h-40 overflow-y-auto rounded-[0.75rem] border border-[var(--sg-line)] bg-white/70 p-1.5">
+        {loading ? (
+          <p className="px-1 py-2 text-xs text-[var(--sg-muted)]">Loading…</p>
+        ) : assets.length === 0 ? (
+          <p className="px-1 py-2 text-xs text-[var(--sg-muted)]">
+            No {kind === "signature" ? "signatures" : "stamps"} yet.
+          </p>
+        ) : (
+          <div className="grid grid-cols-3 gap-1.5">
+            {assets.map((asset) => (
+              <div key={asset.id} className="group/asset relative">
+                <button
+                  type="button"
+                  disabled={locked}
+                  title={asset.name}
+                  onClick={() => onSelect(asset)}
+                  className="flex aspect-square w-full items-center justify-center overflow-hidden rounded-md border border-[var(--sg-line)] bg-[repeating-conic-gradient(#eee_0%_25%,#fff_0%_50%)_50%/8px_8px] p-1 transition hover:border-[var(--sg-accent)] disabled:opacity-50"
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={assetDataUrl(asset)}
+                    alt={asset.name}
+                    className="max-h-full max-w-full object-contain"
+                    draggable={false}
+                  />
+                </button>
+                <button
+                  type="button"
+                  className="absolute right-0.5 top-0.5 inline-flex h-5 w-5 items-center justify-center rounded text-[var(--sg-muted)] opacity-0 transition-colors group-hover/asset:opacity-100 hover:bg-transparent hover:text-red-600 disabled:opacity-0"
+                  aria-label={`Remove ${asset.name}`}
+                  title="Remove"
+                  disabled={locked}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleRemove(asset.id);
+                  }}
+                >
+                  <TrashIcon />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      {error ? <p className="mt-1.5 text-xs text-red-600">{error}</p> : null}
+    </div>
+  );
+}

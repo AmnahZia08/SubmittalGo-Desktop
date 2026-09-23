@@ -1,4 +1,10 @@
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
+import {
+  popGraphicsState,
+  pushGraphicsState,
+  rotateDegrees,
+  translate,
+} from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import { ensurePdfJsWorker } from "./appendPdfPages";
 import { compressPdfUnderMaxBytes } from "./compressPdf";
@@ -12,6 +18,8 @@ export const OVERLAY_FONTS: { id: OverlayFontId; label: string; css: string }[] 
   { id: "times", label: "Times", css: '"Times New Roman", Times, serif' },
   { id: "courier", label: "Courier", css: '"Courier New", Courier, monospace' },
 ];
+
+export type OverlayKind = "text" | "signature" | "stamp";
 
 export type TextOverlay = {
   id: string;
@@ -56,7 +64,37 @@ export type TextOverlay = {
   borderWidth?: number;
   /** Hex border color when borderWidth > 0. */
   borderColor?: string;
+  /** Defaults to text when omitted. */
+  kind?: OverlayKind;
+  /** PNG/JPEG payload for signature & stamp overlays (no data: prefix). */
+  imageBase64?: string;
+  imageMime?: "image/png" | "image/jpeg";
+  /** Optional date line drawn under a signature image. */
+  dateText?: string;
+  /** Clockwise rotation in degrees (0–360). */
+  rotation?: number;
 };
+
+export function resolveOverlayRotation(overlay: Pick<TextOverlay, "rotation">): number {
+  const raw = overlay.rotation ?? 0;
+  if (!Number.isFinite(raw)) return 0;
+  const normalized = ((raw % 360) + 360) % 360;
+  return normalized;
+}
+
+export function resolveOverlayKind(overlay: Pick<TextOverlay, "kind">): OverlayKind {
+  return overlay.kind ?? "text";
+}
+
+export function isImageOverlay(overlay: Pick<TextOverlay, "kind" | "imageBase64">): boolean {
+  const kind = resolveOverlayKind(overlay);
+  return (kind === "signature" || kind === "stamp") && Boolean(overlay.imageBase64);
+}
+
+export function overlayHasBurnContent(overlay: TextOverlay): boolean {
+  if (isImageOverlay(overlay)) return true;
+  return overlay.text.trim().length > 0;
+}
 
 export function resolveOverlayFontId(overlay: Pick<TextOverlay, "fontFamily">): OverlayFontId {
   return overlay.fontFamily ?? "helvetica";
@@ -238,18 +276,86 @@ async function openPdfJs(bytes: Uint8Array): Promise<PdfJsDoc> {
   return (await task.promise) as unknown as PdfJsDoc;
 }
 
+function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function loadHtmlImage(dataUrl: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Failed to decode overlay image."));
+    img.src = dataUrl;
+  });
+}
+
+/** Image occupies most of the box; optional date uses a bottom strip. */
+function imageLayout(overlay: TextOverlay, boxW: number, boxH: number) {
+  const hasDate =
+    resolveOverlayKind(overlay) === "signature" && Boolean(overlay.dateText?.trim());
+  const dateStrip = hasDate ? Math.min(boxH * 0.28, Math.max(14, overlay.fontSize * 1.4)) : 0;
+  return {
+    hasDate,
+    dateStrip,
+    imageH: Math.max(1, boxH - dateStrip),
+    imageW: boxW,
+  };
+}
+
 function drawOverlaysOnCanvas(
   ctx: CanvasRenderingContext2D,
   canvasWidth: number,
   canvasHeight: number,
   overlays: TextOverlay[],
   scale: number,
+  imageMap: Map<string, HTMLImageElement>,
 ) {
   for (const overlay of overlays) {
-    const text = overlay.text.trimEnd();
-    if (!text.trim()) continue;
     const x = overlay.x * canvasWidth;
     const y = overlay.y * canvasHeight;
+    const boxW = overlay.boxW * canvasWidth;
+    const boxH = overlay.boxH * canvasHeight;
+    const rotation = resolveOverlayRotation(overlay);
+    const cx = x + boxW / 2;
+    const cy = y + boxH / 2;
+
+    ctx.save();
+    if (rotation !== 0) {
+      ctx.translate(cx, cy);
+      ctx.rotate((rotation * Math.PI) / 180);
+      ctx.translate(-cx, -cy);
+    }
+
+    if (isImageOverlay(overlay) && overlay.imageBase64) {
+      const img = imageMap.get(overlay.id);
+      if (!img) {
+        ctx.restore();
+        continue;
+      }
+      const layout = imageLayout(overlay, boxW, boxH);
+      ctx.drawImage(img, x, y, layout.imageW, layout.imageH);
+      if (layout.hasDate && overlay.dateText) {
+        const size = Math.max(2, overlay.fontSize * scale);
+        ctx.font = `normal ${size}px Helvetica, Arial, sans-serif`;
+        ctx.fillStyle = overlay.color || "#102033";
+        ctx.textBaseline = "top";
+        ctx.textAlign = "center";
+        const dateY = y + layout.imageH + Math.max(2, size * 0.15);
+        ctx.fillText(overlay.dateText.trim(), x + boxW / 2, dateY, boxW);
+        ctx.textAlign = "start";
+      }
+      ctx.restore();
+      continue;
+    }
+
+    const text = overlay.text.trimEnd();
+    if (!text.trim()) {
+      ctx.restore();
+      continue;
+    }
     const size = Math.max(2, overlay.fontSize * scale);
     const lines = overlayLines(text).map((l) => l || " ");
     const lineHeight = size * (lines.length > 1 ? 1.25 : 1.05);
@@ -260,15 +366,12 @@ function drawOverlaysOnCanvas(
       8,
       ...lines.map((line) => ctx.measureText(line).width + 1),
     );
-    const boxW = Math.max(overlay.boxW * canvasWidth, measuredW + pad * 2);
-    const boxH = Math.max(
-      overlay.boxH * canvasHeight,
-      lines.length * lineHeight + pad * 2,
-    );
+    const drawW = Math.max(boxW, measuredW + pad * 2);
+    const drawH = Math.max(boxH, lines.length * lineHeight + pad * 2);
 
     if (overlay.backgroundColor) {
       ctx.fillStyle = overlay.backgroundColor;
-      ctx.fillRect(x, y, boxW, boxH);
+      ctx.fillRect(x, y, drawW, drawH);
     }
 
     const borderW = overlay.borderWidth ?? 0;
@@ -278,8 +381,8 @@ function drawOverlaysOnCanvas(
       ctx.strokeRect(
         x + ctx.lineWidth / 2,
         y + ctx.lineWidth / 2,
-        boxW - ctx.lineWidth,
-        boxH - ctx.lineWidth,
+        drawW - ctx.lineWidth,
+        drawH - ctx.lineWidth,
       );
     }
 
@@ -289,9 +392,9 @@ function drawOverlaysOnCanvas(
 
     lines.forEach((line, i) => {
       const ly = y + pad + i * lineHeight;
-      if (ly > y + boxH) return;
+      if (ly > y + drawH) return;
       const lineW = ctx.measureText(line).width;
-      const lx = alignedLineX(align, x, pad, Math.max(0, boxW - pad * 2), lineW);
+      const lx = alignedLineX(align, x, pad, Math.max(0, drawW - pad * 2), lineW);
       ctx.fillText(line, lx, ly);
       if (overlay.underline) {
         ctx.strokeStyle = overlay.color || "#102033";
@@ -302,15 +405,70 @@ function drawOverlaysOnCanvas(
         ctx.stroke();
       }
     });
+    ctx.restore();
   }
 }
 
-function drawOverlayOnPage(
+async function drawOverlayOnPage(
   page: PDFPage,
   overlay: TextOverlay,
-  font: PDFFont,
+  font: PDFFont | null,
+  pdfDoc: PDFDocument,
 ) {
   const { width, height } = page.getSize();
+  const boxW = overlay.boxW * width;
+  const boxH = overlay.boxH * height;
+  const originX = overlay.x * width;
+  const topY = height - overlay.y * height;
+  const rotation = resolveOverlayRotation(overlay);
+  const centerX = originX + boxW / 2;
+  const centerY = topY - boxH / 2;
+
+  if (rotation !== 0) {
+    // PDF rotate is counter-clockwise; UI rotation is clockwise (CSS).
+    page.pushOperators(
+      pushGraphicsState(),
+      translate(centerX, centerY),
+      rotateDegrees(-rotation),
+      translate(-centerX, -centerY),
+    );
+  }
+
+  try {
+  if (isImageOverlay(overlay) && overlay.imageBase64) {
+    const bytes = base64ToBytes(overlay.imageBase64);
+    const image =
+      overlay.imageMime === "image/jpeg"
+        ? await pdfDoc.embedJpg(bytes)
+        : await pdfDoc.embedPng(bytes);
+    const layout = imageLayout(overlay, boxW, boxH);
+    const imageBottom = topY - layout.imageH;
+    page.drawImage(image, {
+      x: originX,
+      y: imageBottom,
+      width: layout.imageW,
+      height: layout.imageH,
+    });
+    if (layout.hasDate && overlay.dateText && font) {
+      const size = Math.max(2, overlay.fontSize);
+      const { r, g, b } = hexToRgb01(overlay.color || "#102033");
+      const label = overlay.dateText.trim();
+      const textW = font.widthOfTextAtSize(label, size);
+      const textX = originX + Math.max(0, (boxW - textW) / 2);
+      // PDF y grows upward; place the date just below the image.
+      const dateBaseline = imageBottom - Math.max(2, size * 0.2) - size;
+      page.drawText(label, {
+        x: textX,
+        y: Math.max(0, dateBaseline),
+        size,
+        font,
+        color: rgb(r, g, b),
+      });
+    }
+    return;
+  }
+
+  if (!font) return;
   const size = Math.max(2, overlay.fontSize);
   const lines = overlayLines(overlay.text).map((l) => l || " ");
   const lineHeight = size * (lines.length > 1 ? 1.25 : 1.05);
@@ -319,13 +477,10 @@ function drawOverlayOnPage(
     8,
     ...lines.map((line) => font.widthOfTextAtSize(line, size) + 1),
   );
-  const boxW = Math.max(overlay.boxW * width, measuredW + pad * 2);
-  const boxH = Math.max(
-    overlay.boxH * height,
-    lines.length * lineHeight + pad * 2,
-  );
-  const textX = overlay.x * width;
-  const textTop = height - overlay.y * height;
+  const drawW = Math.max(boxW, measuredW + pad * 2);
+  const drawH = Math.max(boxH, lines.length * lineHeight + pad * 2);
+  const textX = originX;
+  const textTop = topY;
   const borderW = overlay.borderWidth ?? 0;
 
   if (overlay.backgroundColor || borderW > 0) {
@@ -333,9 +488,9 @@ function drawOverlayOnPage(
     const bc = borderW > 0 ? hexToRgb01(overlay.borderColor || "#102033") : null;
     page.drawRectangle({
       x: textX,
-      y: textTop - boxH,
-      width: boxW,
-      height: boxH,
+      y: textTop - drawH,
+      width: drawW,
+      height: drawH,
       ...(bg ? { color: rgb(bg.r, bg.g, bg.b) } : {}),
       ...(bc
         ? { borderColor: rgb(bc.r, bc.g, bc.b), borderWidth: borderW }
@@ -346,10 +501,10 @@ function drawOverlayOnPage(
   const { r, g, b } = hexToRgb01(overlay.color);
   const color = rgb(r, g, b);
   const align = resolveOverlayTextAlign(overlay);
-  const innerW = Math.max(0, boxW - pad * 2);
+  const innerW = Math.max(0, drawW - pad * 2);
   lines.forEach((line, i) => {
     const baseline = textTop - pad - size - i * lineHeight;
-    if (baseline < textTop - boxH) return;
+    if (baseline < textTop - drawH) return;
     const lineW = font.widthOfTextAtSize(line || " ", size);
     const lineX = alignedLineX(align, textX, pad, innerW, lineW);
     page.drawText(line, {
@@ -368,6 +523,11 @@ function drawOverlayOnPage(
       });
     }
   });
+  } finally {
+    if (rotation !== 0) {
+      page.pushOperators(popGraphicsState());
+    }
+  }
 }
 
 /**
@@ -380,7 +540,7 @@ export async function applyTextOverlaysToPdf(
   file: File,
   overlays: TextOverlay[],
 ): Promise<{ file: File; stillOverLimit: boolean }> {
-  const usable = overlays.filter((o) => o.text.trim().length > 0);
+  const usable = overlays.filter(overlayHasBurnContent);
   const bytes = new Uint8Array(await file.arrayBuffer());
   const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
   const pageCount = src.getPageCount();
@@ -414,10 +574,16 @@ export async function applyTextOverlaysToPdf(
         return font;
       }
 
+      const dateFont = await src.embedFont(StandardFonts.Helvetica);
+
       for (const overlay of usable) {
         if (overlay.page < 1 || overlay.page > pageCount) continue;
         const page = src.getPage(overlay.page - 1);
-        drawOverlayOnPage(page, overlay, await fontFor(overlay));
+        if (isImageOverlay(overlay)) {
+          await drawOverlayOnPage(page, overlay, dateFont, src);
+        } else {
+          await drawOverlayOnPage(page, overlay, await fontFor(overlay), src);
+        }
       }
       const saved = await src.save({ useObjectStreams: true });
       const buf = saved.buffer.slice(
@@ -441,6 +607,16 @@ export async function applyTextOverlaysToPdf(
           byPage.set(overlay.page, list);
         }
 
+        const imageMap = new Map<string, HTMLImageElement>();
+        for (const overlay of usable) {
+          if (!isImageOverlay(overlay) || !overlay.imageBase64) continue;
+          const mime = overlay.imageMime ?? "image/png";
+          imageMap.set(
+            overlay.id,
+            await loadHtmlImage(`data:${mime};base64,${overlay.imageBase64}`),
+          );
+        }
+
         for (let pageNumber = 1; pageNumber <= jsDoc.numPages; pageNumber++) {
           const page = await jsDoc.getPage(pageNumber);
           const baseViewport = page.getViewport({ scale: 1 });
@@ -454,7 +630,14 @@ export async function applyTextOverlaysToPdf(
           await page.render({ canvasContext: ctx, viewport, canvas }).promise;
           const pageOverlays = byPage.get(pageNumber) ?? [];
           if (pageOverlays.length > 0) {
-            drawOverlaysOnCanvas(ctx, canvas.width, canvas.height, pageOverlays, scale);
+            drawOverlaysOnCanvas(
+              ctx,
+              canvas.width,
+              canvas.height,
+              pageOverlays,
+              scale,
+              imageMap,
+            );
           }
 
           const blob = await new Promise<Blob>((resolve, reject) => {

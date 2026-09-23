@@ -45,7 +45,7 @@ npm run dev:web
 | `app/` | Next.js UI (ported from Submittal Go) |
 | `app/lib/desktop/bridge.ts` | Typed desktop API helpers |
 | `app/pdf-edit/page.tsx` | PDF editor (desktop-enhanced) |
-| `public/company-documents/` | Bundled company PDFs |
+| IndexedDB company docs | User-added PDFs (survive app updates) |
 
 ## Packaging (later)
 
