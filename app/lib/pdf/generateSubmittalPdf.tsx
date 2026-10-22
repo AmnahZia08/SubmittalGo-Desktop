@@ -12,6 +12,7 @@ import {
 } from "@react-pdf/renderer";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { getFile } from "../fileStore";
+import { isPdfFile } from "../companyDocuments";
 import { appendPdfPages } from "./appendPdfPages";
 
 export type ProjectDetailRow = {
@@ -271,6 +272,20 @@ function createPdfStyles() {
       backgroundColor: colors.accent,
       borderRadius: 2,
     },
+    naPageBody: {
+      flexGrow: 1,
+      justifyContent: "center",
+      alignItems: "center",
+      marginTop: 80,
+      marginBottom: 80,
+    },
+    naPageText: {
+      fontSize: 16,
+      fontFamily: "Helvetica",
+      fontWeight: 400,
+      color: colors.ink,
+      textAlign: "center" as const,
+    },
   });
 }
 
@@ -320,11 +335,14 @@ function BaseSubmittalDoc({
   projectDetails,
   attachments,
   styles,
+  includeGeneratedIndex,
 }: {
   logoDataUrl: string | null;
   projectDetails: ProjectDetailRow[];
   attachments: AttachmentRow[];
   styles: ReturnType<typeof createPdfStyles>;
+  /** When false, the auto Document Index page is omitted (caller supplies a custom index PDF). */
+  includeGeneratedIndex: boolean;
 }) {
   const details: Array<[string, string]> = (() => {
     const rows = projectDetails
@@ -375,67 +393,81 @@ function BaseSubmittalDoc({
         </View>
       </Page>
 
-      {/* Document index */}
-      <Page size="A4" style={styles.page}>
-        <PageBorder styles={styles} />
+      {/* Document index (skipped when a custom index PDF is supplied) */}
+      {includeGeneratedIndex ? (
+        <Page size="A4" style={styles.page}>
+          <PageBorder styles={styles} />
 
-        <View style={styles.indexTitleBlock}>
-          <Text style={styles.docTitle}>Document Index</Text>
-          <Text style={styles.docSubtitle}>
-            Checklist of documents included in this submittal package.
-          </Text>
-        </View>
-
-        <View style={styles.table}>
-          <View style={styles.indexHeader}>
-            <Text style={[styles.indexHeaderCell, styles.indexSno]}>No.</Text>
-            <Text style={[styles.indexHeaderCell, styles.indexDesc]}>Description</Text>
-            <Text style={[styles.indexHeaderCell, styles.indexYN]}>Yes</Text>
-            <Text style={[styles.indexHeaderCell, styles.indexYN]}>No</Text>
-            <Text style={[styles.indexHeaderCell, styles.indexYN]}>N/A</Text>
-            <Text style={[styles.indexHeaderCell, styles.indexRemarks]}>Remarks</Text>
+          <View style={styles.indexTitleBlock}>
+            <Text style={styles.docTitle}>Document Index</Text>
+            <Text style={styles.docSubtitle}>
+              Checklist of documents included in this submittal package.
+            </Text>
           </View>
 
-          {attachments.length === 0 ? (
-            <View style={[styles.indexRow, { borderBottomWidth: 0 }]}>
-              <Text style={styles.emptyIndex}>No attachments added.</Text>
+          <View style={styles.table}>
+            <View style={styles.indexHeader}>
+              <Text style={[styles.indexHeaderCell, styles.indexSno]}>No.</Text>
+              <Text style={[styles.indexHeaderCell, styles.indexDesc]}>Description</Text>
+              <Text style={[styles.indexHeaderCell, styles.indexYN]}>Yes</Text>
+              <Text style={[styles.indexHeaderCell, styles.indexYN]}>No</Text>
+              <Text style={[styles.indexHeaderCell, styles.indexYN]}>N/A</Text>
+              <Text style={[styles.indexHeaderCell, styles.indexRemarks]}>Remarks</Text>
             </View>
-          ) : (
-            attachments.map((a, i) => {
-              const yes = a.status === "attached";
-              const na = a.status === "na";
-              const no = !yes && !na;
-              const alt = i % 2 === 1;
-              return (
-                <View
-                  key={a.id}
-                  style={[
-                    styles.indexRow,
-                    alt ? styles.rowAlt : {},
-                    i === attachments.length - 1 ? { borderBottomWidth: 0 } : {},
-                  ]}
-                >
-                  <Text style={[styles.indexCell, styles.indexSno]}>{i + 1}</Text>
-                  <Text style={[styles.indexCell, styles.indexDesc]}>{a.name || "—"}</Text>
-                  <StatusMark active={yes} styles={styles} />
-                  <StatusMark active={no} styles={styles} />
-                  <StatusMark active={na} styles={styles} />
-                  <Text style={[styles.indexCell, styles.indexRemarks]} />
-                </View>
-              );
-            })
-          )}
-        </View>
-      </Page>
 
-      {/* Heading pages for each attachment */}
-      {attachments.map((a) => (
-        <Page key={a.id} size="A4" style={styles.page}>
-          <PageBorder styles={styles} />
-          <Text style={styles.headingPageTitle}>{a.name || "Untitled"}</Text>
-          <View style={styles.headingRule} />
+            {attachments.length === 0 ? (
+              <View style={[styles.indexRow, { borderBottomWidth: 0 }]}>
+                <Text style={styles.emptyIndex}>No attachments added.</Text>
+              </View>
+            ) : (
+              attachments.map((a, i) => {
+                const yes = a.status === "attached";
+                const na = a.status === "na";
+                const no = !yes && !na;
+                const alt = i % 2 === 1;
+                return (
+                  <View
+                    key={a.id}
+                    style={[
+                      styles.indexRow,
+                      alt ? styles.rowAlt : {},
+                      i === attachments.length - 1 ? { borderBottomWidth: 0 } : {},
+                    ]}
+                  >
+                    <Text style={[styles.indexCell, styles.indexSno]}>{i + 1}</Text>
+                    <Text style={[styles.indexCell, styles.indexDesc]}>{a.name || "—"}</Text>
+                    <StatusMark active={yes} styles={styles} />
+                    <StatusMark active={no} styles={styles} />
+                    <StatusMark active={na} styles={styles} />
+                    <Text style={[styles.indexCell, styles.indexRemarks]} />
+                  </View>
+                );
+              })
+            )}
+          </View>
         </Page>
-      ))}
+      ) : null}
+
+      {/* Heading pages for each attachment; NA items get a placeholder page after the heading. */}
+      {attachments.flatMap((a) => {
+        const heading = (
+          <Page key={`${a.id}-heading`} size="A4" style={styles.page}>
+            <PageBorder styles={styles} />
+            <Text style={styles.headingPageTitle}>{a.name || "Untitled"}</Text>
+            <View style={styles.headingRule} />
+          </Page>
+        );
+        if (a.status !== "na") return [heading];
+        return [
+          heading,
+          <Page key={`${a.id}-na`} size="A4" style={styles.page}>
+            <PageBorder styles={styles} />
+            <View style={styles.naPageBody}>
+              <Text style={styles.naPageText}>Not applicable</Text>
+            </View>
+          </Page>,
+        ];
+      })}
     </Document>
   );
 }
@@ -465,22 +497,27 @@ async function stampPageNumbers(doc: PDFDocument) {
 export async function generateSubmittalPdf({
   projectDetails,
   attachments,
+  customIndexFile = null,
 }: {
   projectDetails: ProjectDetailRow[];
   attachments: AttachmentRow[];
+  /** When set, replaces the auto-generated Document Index page. */
+  customIndexFile?: File | null;
 }): Promise<Uint8Array> {
   await ensurePdfFonts();
   const pdfStyles = createPdfStyles();
 
   const logoDataUrl = await fetchLogoDataUrl();
+  const useCustomIndex = Boolean(customIndexFile);
 
-  // 1) Render base pages (cover + index + headings) using react-pdf
+  // 1) Render base pages (cover + optional index + headings) using react-pdf
   const baseBlob = await pdf(
     <BaseSubmittalDoc
       logoDataUrl={logoDataUrl}
       projectDetails={projectDetails}
       attachments={attachments}
       styles={pdfStyles}
+      includeGeneratedIndex={!useCustomIndex}
     />,
   ).toBlob();
 
@@ -488,24 +525,45 @@ export async function generateSubmittalPdf({
   const baseDoc = await PDFDocument.load(baseBytes, { ignoreEncryption: true });
   const outDoc = await PDFDocument.create();
 
-  // Copy cover + index (first 2 pages)
-  const basePages = await outDoc.copyPages(baseDoc, [0, 1].filter((i) => i < baseDoc.getPageCount()));
-  basePages.forEach((p) => outDoc.addPage(p));
+  // Cover
+  if (baseDoc.getPageCount() > 0) {
+    const [cover] = await outDoc.copyPages(baseDoc, [0]);
+    outDoc.addPage(cover);
+  }
 
-  // 2) For each attachment: add its heading page, then append its document pages if attached
+  // Index: custom PDF pages, or the generated Document Index page
+  let nextBasePage = 1;
+  if (useCustomIndex && customIndexFile) {
+    const indexBytes = new Uint8Array(await customIndexFile.arrayBuffer());
+    await appendPdfPages(outDoc, indexBytes);
+  } else if (baseDoc.getPageCount() > 1) {
+    const [indexPage] = await outDoc.copyPages(baseDoc, [1]);
+    outDoc.addPage(indexPage);
+    nextBasePage = 2;
+  }
+
+  // 2) For each attachment: add its heading page, then NA placeholder or attached PDF pages.
   for (let i = 0; i < attachments.length; i++) {
-    const headingPageIndex = 2 + i;
-    if (headingPageIndex < baseDoc.getPageCount()) {
-      const [heading] = await outDoc.copyPages(baseDoc, [headingPageIndex]);
+    const a = attachments[i];
+    if (nextBasePage < baseDoc.getPageCount()) {
+      const [heading] = await outDoc.copyPages(baseDoc, [nextBasePage]);
       outDoc.addPage(heading);
+      nextBasePage += 1;
     }
 
-    const a = attachments[i];
+    if (a.status === "na") {
+      if (nextBasePage < baseDoc.getPageCount()) {
+        const [naPage] = await outDoc.copyPages(baseDoc, [nextBasePage]);
+        outDoc.addPage(naPage);
+        nextBasePage += 1;
+      }
+      continue;
+    }
+
     if (a.status !== "attached") continue;
 
     const file = await getFile(a.id);
-    if (!file) continue;
-    if (file.type !== "application/pdf") continue;
+    if (!file || !isPdfFile(file)) continue;
 
     const bytes = new Uint8Array(await file.arrayBuffer());
     await appendPdfPages(outDoc, bytes);

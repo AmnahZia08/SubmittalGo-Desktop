@@ -11,7 +11,8 @@ import {
   type AttachmentRow,
   type ProjectDetailRow,
 } from "../lib/pdf/generateSubmittalPdf";
-import { openPdfEditTab, subscribePdfEditSaved } from "../lib/pdf/pdfEditNav";
+import { openPdfEditTab, CUSTOM_INDEX_FILE_ID, subscribePdfEditSaved } from "../lib/pdf/pdfEditNav";
+import { isPdfFile } from "../lib/companyDocuments";
 
 const DEBOUNCE_MS = 450;
 /** A4 portrait ratio (height / width). */
@@ -44,19 +45,57 @@ type SubmittalLivePreviewProps = {
   attachments: AttachmentRow[];
   /** Bump when attachment bytes change (e.g. after PDF edit). */
   revisionKey?: string;
+  /** When true, load and use the custom index PDF from IndexedDB. */
+  useCustomIndex?: boolean;
 };
 
-async function buildPageEditTargets(attachments: AttachmentRow[]): Promise<PageEditTarget[]> {
-  // Cover + index are generated pages (edit via staged full preview).
-  const targets: PageEditTarget[] = [{}, {}];
+async function buildPageEditTargets(
+  attachments: AttachmentRow[],
+  useCustomIndex: boolean,
+): Promise<PageEditTarget[]> {
+  // Cover is always a generated page (edit via staged full preview).
+  const targets: PageEditTarget[] = [{}];
+
+  if (useCustomIndex) {
+    const indexFile = await getFile(CUSTOM_INDEX_FILE_ID);
+    if (indexFile && isPdfFile(indexFile)) {
+      try {
+        const bytes = new Uint8Array(await indexFile.arrayBuffer());
+        const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+        const count = doc.getPageCount();
+        for (let page = 1; page <= count; page++) {
+          targets.push({
+            attachment: {
+              fileId: CUSTOM_INDEX_FILE_ID,
+              name: indexFile.name || "Document index",
+              page,
+            },
+          });
+        }
+      } catch {
+        targets.push({});
+      }
+    } else {
+      targets.push({});
+    }
+  } else {
+    // Auto-generated Document Index page.
+    targets.push({});
+  }
 
   for (const attachment of attachments) {
     // Heading page for this attachment (generated).
     targets.push({});
 
+    if (attachment.status === "na") {
+      // Generated "Not applicable" placeholder page after the heading.
+      targets.push({});
+      continue;
+    }
+
     if (attachment.status !== "attached") continue;
     const stored = await getFile(attachment.id);
-    if (!stored || stored.type !== "application/pdf") continue;
+    if (!stored || !isPdfFile(stored)) continue;
 
     try {
       const bytes = new Uint8Array(await stored.arrayBuffer());
@@ -87,6 +126,7 @@ export function SubmittalLivePreview({
   projectDetails,
   attachments,
   revisionKey = "",
+  useCustomIndex = false,
 }: SubmittalLivePreviewProps) {
   const [file, setFile] = useState<File | null>(null);
   const [pageCount, setPageCount] = useState(0);
@@ -138,12 +178,16 @@ export function SubmittalLivePreview({
     const timer = window.setTimeout(() => {
       void (async () => {
         try {
+          const customIndexFile = useCustomIndex
+            ? await getFile(CUSTOM_INDEX_FILE_ID)
+            : null;
           const [bytes, targets] = await Promise.all([
             generateSubmittalPdf({
               projectDetails,
               attachments,
+              customIndexFile,
             }),
-            buildPageEditTargets(attachments),
+            buildPageEditTargets(attachments, useCustomIndex),
           ]);
           if (requestId !== requestIdRef.current) return;
 
@@ -177,7 +221,7 @@ export function SubmittalLivePreview({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [projectDetails, attachments, revisionKey]);
+  }, [projectDetails, attachments, revisionKey, useCustomIndex]);
 
   async function editPreviewPage(pageNumber: number) {
     const target = pageTargets[pageNumber - 1];

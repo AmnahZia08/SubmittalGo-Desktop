@@ -9,7 +9,9 @@ import { PdfThumb } from "../components/PdfThumb";
 import { EditIcon, TrashIcon } from "../components/ActionIcons";
 import { CustomSubmittalLivePreview } from "../components/CustomSubmittalLivePreview";
 import { CompanyDocumentsPicker } from "../components/CompanyDocumentsPicker";
-import { deleteFile, getFile, putFile } from "../lib/fileStore";import { mergePdfFiles, PdfPageAppender } from "../lib/pdf/appendPdfPages";
+import { isPdfFile } from "../lib/companyDocuments";
+import { deleteFile, getFile, putFile } from "../lib/fileStore";
+import { mergePdfFiles, PdfPageAppender } from "../lib/pdf/appendPdfPages";
 import { compressPdfUnderMaxBytes } from "../lib/pdf/compressPdf";
 import { openPdfEditTab, subscribePdfEditSaved } from "../lib/pdf/pdfEditNav";
 
@@ -52,12 +54,19 @@ async function getPdfPageCount(file: File): Promise<number> {
   return doc.getPageCount();
 }
 
-async function mergeSelectedFiles(files: File[]): Promise<File | null> {
-  if (files.length === 0) return null;
-  if (files.length === 1) return files[0] ?? null;
+/** Normalize to application/pdf so IndexedDB-restored files (empty type) still merge. */
+function asPdfFile(file: File): File {
+  if (file.type === "application/pdf") return file;
+  return new File([file], file.name, {
+    type: "application/pdf",
+    lastModified: file.lastModified || Date.now(),
+  });
+}
 
-  const pdfs = files.filter((f) => f.type === "application/pdf");
-  if (pdfs.length !== files.length) return files[0] ?? null;
+async function mergeSelectedFiles(files: File[]): Promise<File | null> {
+  const pdfs = files.filter(isPdfFile).map(asPdfFile);
+  if (pdfs.length === 0) return null;
+  if (pdfs.length === 1) return pdfs[0] ?? null;
 
   const mergedBytes = await mergePdfFiles(pdfs);
   const mergedBuf = mergedBytes.buffer.slice(
@@ -118,13 +127,21 @@ function UploadModal({
 }) {
   const fileInputId = useId();
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [companyDocKeys, setCompanyDocKeys] = useState<string[]>([]);
+  const [companyFiles, setCompanyFiles] = useState<File[]>([]);
+  const [uploadedFiles, setUploadedFiles] = useState<File[]>([]);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const selectedFiles = useMemo(
+    () => [...companyFiles, ...uploadedFiles],
+    [companyFiles, uploadedFiles],
+  );
 
   useEffect(() => {
     if (!open) {
-      setSelectedFiles([]);
       setCompanyDocKeys([]);
+      setCompanyFiles([]);
+      setUploadedFiles([]);
+      setUploadError(null);
       if (inputRef.current) inputRef.current.value = "";
       return;
     }
@@ -171,10 +188,11 @@ function UploadModal({
           <CompanyDocumentsPicker
             selectedIds={companyDocKeys}
             disabled={isBusy}
+            hint="Select company docs and/or upload from your computer — all PDFs are merged into one insert."
             onSelectionChange={(ids, files) => {
               setCompanyDocKeys(ids);
-              setSelectedFiles(files);
-              if (inputRef.current) inputRef.current.value = "";
+              setCompanyFiles(files);
+              setUploadError(null);
             }}
           />
 
@@ -186,22 +204,40 @@ function UploadModal({
               id={fileInputId}
               ref={inputRef}
               type="file"
-              accept="application/pdf"
+              accept="application/pdf,.pdf"
               multiple
               className="block w-full text-sm file:mr-4 file:rounded-[0.9rem] file:border-0 file:bg-[var(--sg-accent)] file:px-4 file:py-2 file:text-sm file:font-semibold file:text-white hover:file:opacity-90"
               onChange={(e) => {
-                const files = e.target.files ? Array.from(e.target.files) : [];
-                setSelectedFiles(files);
-                setCompanyDocKeys([]);
+                // FileList is live — snapshot BEFORE clearing the input.
+                const snapshot =
+                  e.target.files && e.target.files.length > 0
+                    ? Array.from(e.target.files)
+                    : [];
+                e.target.value = "";
+                setUploadError(null);
+                if (snapshot.length === 0) return;
+                const incoming = snapshot.filter(isPdfFile).map(asPdfFile);
+                if (incoming.length === 0) {
+                  setUploadError("Please choose PDF files.");
+                  return;
+                }
+                setUploadedFiles((prev) => [...prev, ...incoming]);
               }}
             />
             <div className="mt-2 text-xs text-[var(--sg-muted)]">
               {selectedFiles.length > 0
                 ? `${selectedFiles.length} file${selectedFiles.length === 1 ? "" : "s"} selected${
-                    selectedFiles[0] ? `: ${selectedFiles[0].name}` : ""
+                    companyFiles.length > 0 && uploadedFiles.length > 0
+                      ? ` (${companyFiles.length} company + ${uploadedFiles.length} uploaded)`
+                      : selectedFiles[0]
+                        ? `: ${selectedFiles[0].name}`
+                        : ""
                   }`
-                : "No document selected"}
+                : "Company docs and computer uploads are merged. No document selected."}
             </div>
+            {uploadError ? (
+              <p className="mt-1.5 text-xs text-[var(--sg-danger,#b42318)]">{uploadError}</p>
+            ) : null}
           </div>
         </div>
 

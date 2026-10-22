@@ -75,7 +75,7 @@ function toMeta(record: CompanyDocumentRecord): CompanyDocument {
   };
 }
 
-function isPdfFile(file: File): boolean {
+export function isPdfFile(file: File): boolean {
   if (file.type === "application/pdf") return true;
   return file.name.toLowerCase().endsWith(".pdf");
 }
@@ -92,7 +92,11 @@ export async function loadCompanyDocument(id: string): Promise<File> {
     store.get(id),
   );
   if (!row?.file) throw new Error("Company document not found.");
-  return row.file;
+  // Re-wrap so name/MIME survive IndexedDB round-trips across browsers.
+  return new File([row.file], row.fileName || "document.pdf", {
+    type: "application/pdf",
+    lastModified: row.addedAt || Date.now(),
+  });
 }
 
 export async function loadCompanyDocuments(ids: string[]): Promise<File[]> {

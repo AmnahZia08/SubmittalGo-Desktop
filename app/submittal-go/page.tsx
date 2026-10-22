@@ -1,9 +1,9 @@
 "use client";
 
-import { Suspense, useEffect, useId, useMemo, useState } from "react";
+import { Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { deleteFile, putFile } from "../lib/fileStore";
+import { deleteFile, getFile, putFile } from "../lib/fileStore";
 import {
   generateSubmittalPdf,
   type AttachmentRow,
@@ -11,13 +11,19 @@ import {
 } from "../lib/pdf/generateSubmittalPdf";
 import { mergePdfFiles } from "../lib/pdf/appendPdfPages";
 import { compressPdfUnderMaxBytes } from "../lib/pdf/compressPdf";
-import { openPdfEditTab, subscribePdfEditSaved } from "../lib/pdf/pdfEditNav";
+import {
+  openPdfEditTab,
+  CUSTOM_INDEX_FILE_ID,
+  subscribePdfEditSaved,
+} from "../lib/pdf/pdfEditNav";
 import { BrandMark } from "../components/Brand";
 import { AttachmentThumb } from "../components/AttachmentThumb";
 import { PdfThumb } from "../components/PdfThumb";
 import { EditIcon, TrashIcon } from "../components/ActionIcons";
 import { SubmittalLivePreview } from "../components/SubmittalLivePreview";
 import { CompanyDocumentsPicker } from "../components/CompanyDocumentsPicker";
+import { isPdfFile } from "../lib/companyDocuments";
+
 function PageLoading() {
   return (
     <div className="sg-page">
@@ -30,11 +36,27 @@ function PageLoading() {
 
 const ATTACHMENTS_STORAGE_KEY = "sm_attachments_v1";
 const PROJECT_DETAILS_STORAGE_KEY = "sm_project_details_v1";
+const CUSTOM_INDEX_STORAGE_KEY = "sm_custom_index_v1";
+
+type CustomIndexMeta = {
+  name: string;
+  size: number;
+  lastModified: number;
+};
 
 type ProjectDetailRowState = ProjectDetailRow & { id: string };
 
 function newDetailRow(): ProjectDetailRowState {
   return { id: crypto.randomUUID(), label: "", value: "" };
+}
+
+/** Normalize to application/pdf so IndexedDB-restored files (empty type) still merge. */
+function asPdfFile(file: File): File {
+  if (file.type === "application/pdf") return file;
+  return new File([file], file.name, {
+    type: "application/pdf",
+    lastModified: file.lastModified || Date.now(),
+  });
 }
 
 function parseAttachments(raw: string | null): AttachmentRow[] {
@@ -102,15 +124,9 @@ function parseProjectDetails(raw: string | null): ProjectDetailRowState[] {
 }
 
 async function mergeSelectedFiles(files: FileList | File[]): Promise<File | null> {
-  const list = Array.from(files);
-  if (list.length === 0) return null;
-  if (list.length === 1) return list[0] ?? null;
-
-  const pdfs = list.filter((f) => f.type === "application/pdf");
-  if (pdfs.length !== list.length) {
-    // If non-PDF files slip through, keep behavior predictable by falling back to the first file.
-    return list[0] ?? null;
-  }
+  const pdfs = Array.from(files).filter(isPdfFile).map(asPdfFile);
+  if (pdfs.length === 0) return null;
+  if (pdfs.length === 1) return pdfs[0] ?? null;
 
   const mergedBytes = await mergePdfFiles(pdfs);
   const mergedBuf = mergedBytes.buffer.slice(
@@ -146,12 +162,33 @@ function SubmittalMakerInner() {
   const [newAttachmentAttached, setNewAttachmentAttached] = useState(true);
   const [newAttachmentFile, setNewAttachmentFile] = useState<File | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [customIndexMeta, setCustomIndexMeta] = useState<CustomIndexMeta | null>(null);
+  const [customIndexFile, setCustomIndexFile] = useState<File | null>(null);
+  const customIndexInputId = useId();
 
   const [projectDetails, setProjectDetails] = useState<ProjectDetailRowState[]>([]);
 
   useEffect(() => {
     setAttachments(parseAttachments(localStorage.getItem(ATTACHMENTS_STORAGE_KEY)));
     setProjectDetails(parseProjectDetails(localStorage.getItem(PROJECT_DETAILS_STORAGE_KEY)));
+    try {
+      const raw = localStorage.getItem(CUSTOM_INDEX_STORAGE_KEY);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          const r = parsed as Record<string, unknown>;
+          if (typeof r.name === "string" && typeof r.size === "number") {
+            setCustomIndexMeta({
+              name: r.name,
+              size: r.size,
+              lastModified: typeof r.lastModified === "number" ? r.lastModified : 0,
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore corrupt prefs
+    }
     setHydrated(true);
   }, []);
 
@@ -165,11 +202,80 @@ function SubmittalMakerInner() {
     localStorage.setItem(PROJECT_DETAILS_STORAGE_KEY, JSON.stringify(projectDetails));
   }, [projectDetails, hydrated]);
 
+  useEffect(() => {
+    if (!hydrated) return;
+    if (customIndexMeta) {
+      localStorage.setItem(CUSTOM_INDEX_STORAGE_KEY, JSON.stringify(customIndexMeta));
+    } else {
+      localStorage.removeItem(CUSTOM_INDEX_STORAGE_KEY);
+    }
+  }, [customIndexMeta, hydrated]);
+
+  // Restore custom index PDF from IndexedDB when metadata says one was attached.
+  useEffect(() => {
+    if (!hydrated) return;
+    let cancelled = false;
+    void (async () => {
+      if (!customIndexMeta) {
+        setCustomIndexFile(null);
+        return;
+      }
+      const stored = await getFile(CUSTOM_INDEX_FILE_ID);
+      if (cancelled) return;
+      if (!stored || !isPdfFile(stored)) {
+        setCustomIndexMeta(null);
+        setCustomIndexFile(null);
+        return;
+      }
+      setCustomIndexFile(
+        stored.type === "application/pdf"
+          ? stored
+          : new File([stored], stored.name || customIndexMeta.name || "index.pdf", {
+              type: "application/pdf",
+              lastModified: stored.lastModified || customIndexMeta.lastModified || Date.now(),
+            }),
+      );
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    hydrated,
+    customIndexMeta?.name,
+    customIndexMeta?.size,
+    customIndexMeta?.lastModified,
+    thumbRevisions[CUSTOM_INDEX_FILE_ID],
+  ]);
+
   function bumpThumbRevision(fileId: string) {
     setThumbRevisions((prev) => ({
       ...prev,
       [fileId]: (prev[fileId] ?? 0) + 1,
     }));
+  }
+
+  async function uploadCustomIndex(file: File | null) {
+    if (!file) return;
+    if (!isPdfFile(file)) {
+      window.alert("Please select a PDF file for the document index.");
+      return;
+    }
+    const pdf = asPdfFile(file);
+    await putFile(CUSTOM_INDEX_FILE_ID, pdf);
+    setCustomIndexFile(pdf);
+    setCustomIndexMeta({
+      name: pdf.name,
+      size: pdf.size,
+      lastModified: pdf.lastModified,
+    });
+    bumpThumbRevision(CUSTOM_INDEX_FILE_ID);
+  }
+
+  async function clearCustomIndex() {
+    await deleteFile(CUSTOM_INDEX_FILE_ID);
+    setCustomIndexFile(null);
+    setCustomIndexMeta(null);
+    bumpThumbRevision(CUSTOM_INDEX_FILE_ID);
   }
 
   useEffect(() => {
@@ -374,6 +480,61 @@ function SubmittalMakerInner() {
         </div>
 
         <div className="mt-10">
+          <h2 className="sg-section-title">Document index</h2>
+          <p className="mt-1 text-sm text-[var(--sg-muted)]">
+            Optional. Upload index page. If none is attached, it will be auto-generated.
+          </p>
+
+          <div className="mt-4 rounded-[1rem] border border-[var(--sg-line)] bg-white/60 p-4">
+            {customIndexFile ? (
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex min-w-0 items-center gap-3">
+                  <PdfThumb file={customIndexFile} width={72} />
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-semibold">
+                      {customIndexMeta?.name || customIndexFile.name}
+                    </div>
+                    <div className="mt-1 text-xs text-[var(--sg-muted)]">Uploaded index</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void clearCustomIndex()}
+                  className="sg-icon-action sg-icon-action-danger"
+                  aria-label="Remove"
+                  title="Remove"
+                >
+                  <TrashIcon />
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <label
+                  htmlFor={customIndexInputId}
+                  className="sg-btn sg-btn-primary h-10 cursor-pointer"
+                >
+                  Upload index PDF
+                </label>
+                <span className="text-xs text-[var(--sg-muted)]">
+                  Default: auto-generated document index
+                </span>
+              </div>
+            )}
+            <input
+              id={customIndexInputId}
+              type="file"
+              className="hidden"
+              accept="application/pdf,.pdf"
+              onChange={(e) => {
+                const file = e.target.files?.[0] ?? null;
+                e.target.value = "";
+                void uploadCustomIndex(file);
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="mt-10">
           <h2 className="sg-section-title">Attachments</h2>
 
           {isAddingAttachment && addingAfterId === null ? (
@@ -509,9 +670,14 @@ function SubmittalMakerInner() {
                   label,
                   value,
                 }));
+                let indexForPdf = customIndexFile;
+                if (customIndexMeta && !indexForPdf) {
+                  indexForPdf = await getFile(CUSTOM_INDEX_FILE_ID);
+                }
                 const bytes = await generateSubmittalPdf({
                   projectDetails: pdfRows,
                   attachments,
+                  customIndexFile: indexForPdf,
                 });
                 const buf = (bytes.buffer as ArrayBuffer).slice(
                   bytes.byteOffset,
@@ -562,6 +728,7 @@ function SubmittalMakerInner() {
             projectDetails={previewDetails}
             attachments={attachments}
             revisionKey={previewRevisionKey}
+            useCustomIndex={Boolean(customIndexFile)}
           />
         </div>
       </div>
@@ -592,35 +759,84 @@ function AttachmentAddRow({
 }) {
   const fileInputId = useId();
   const [isMerging, setIsMerging] = useState(false);
+  const [mergeError, setMergeError] = useState<string | null>(null);
   const [companyDocKeys, setCompanyDocKeys] = useState<string[]>([]);
+  const [uploadedCount, setUploadedCount] = useState(0);
   const [isLoadingCompanyDoc, setIsLoadingCompanyDoc] = useState(false);
+  const companyFilesRef = useRef<File[]>([]);
+  const uploadedFilesRef = useRef<File[]>([]);
+  const mergeSeqRef = useRef(0);
   const hasFile = !!file;
 
-  async function applyCompanyDocuments(ids: string[], files: File[]) {
-    setCompanyDocKeys(ids);
-    if (ids.length === 0 || files.length === 0) {
+  async function syncFromSources() {
+    const companyFiles = companyFilesRef.current;
+    const uploads = uploadedFilesRef.current;
+    const all = [...companyFiles, ...uploads];
+    const seq = ++mergeSeqRef.current;
+    setMergeError(null);
+
+    if (all.length === 0) {
       setFile(null);
+      setIsMerging(false);
       return;
     }
 
+    if (all.length === 1) {
+      const only = all[0]!;
+      setFile(only);
+      setAttached(true);
+      if (!name.trim()) setName(only.name.replace(/\.pdf$/i, ""));
+      setIsMerging(false);
+      return;
+    }
+
+    setIsMerging(true);
     try {
-      setIsLoadingCompanyDoc(true);
-      const merged = await mergeSelectedFiles(files);
+      const merged = await mergeSelectedFiles(all);
+      if (seq !== mergeSeqRef.current) return;
+      if (!merged) {
+        setMergeError("Could not merge the selected PDFs.");
+        return;
+      }
       setFile(merged);
       setAttached(true);
-      if (files.length === 1) {
-        setName(files[0]!.name.replace(/\.pdf$/i, ""));
-      } else if (!name.trim()) {
-        const first = files[0]!.name.replace(/\.pdf$/i, "");
-        setName(`${first} (+${files.length - 1})`);
+      if (!name.trim()) {
+        const first = all[0]!.name.replace(/\.pdf$/i, "");
+        setName(`${first} (+${all.length - 1})`);
       }
-    } catch {
-      setFile(null);
-      setCompanyDocKeys([]);
+    } catch (err) {
+      if (seq !== mergeSeqRef.current) return;
+      setMergeError(
+        err instanceof Error ? err.message : "Could not merge the selected PDFs.",
+      );
+    } finally {
+      if (seq === mergeSeqRef.current) setIsMerging(false);
+    }
+  }
+
+  async function applyCompanyDocuments(ids: string[], files: File[]) {
+    setCompanyDocKeys(ids);
+    companyFilesRef.current = files;
+    setIsLoadingCompanyDoc(true);
+    try {
+      await syncFromSources();
     } finally {
       setIsLoadingCompanyDoc(false);
     }
   }
+
+  const sourceSummary = (() => {
+    const parts: string[] = [];
+    if (companyDocKeys.length > 0) {
+      parts.push(
+        `${companyDocKeys.length} company doc${companyDocKeys.length === 1 ? "" : "s"}`,
+      );
+    }
+    if (uploadedCount > 0) {
+      parts.push(`${uploadedCount} uploaded file${uploadedCount === 1 ? "" : "s"}`);
+    }
+    return parts.length > 0 ? parts.join(" + ") : null;
+  })();
 
   return (
     <div className="mt-4 rounded-[1rem] border border-[var(--sg-line)] bg-white/60 p-4">
@@ -628,8 +844,8 @@ function AttachmentAddRow({
         <div className="sm:col-span-3">
           <CompanyDocumentsPicker
             selectedIds={companyDocKeys}
-            disabled={isMerging}
-            hint="Select one or more documents (they will be merged into one attachment)."
+            disabled={isLoadingCompanyDoc || isMerging}
+            hint="Select company docs and/or upload from your computer — all PDFs are merged into one attachment."
             onSelectionChange={(ids, files) => {
               void applyCompanyDocuments(ids, files);
             }}
@@ -668,53 +884,59 @@ function AttachmentAddRow({
           <div className="sm:col-span-3">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
               {file ? <PdfThumb file={file} width={72} /> : null}
-              <div className="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:items-center">
-                <label htmlFor={fileInputId} className="sg-btn sg-btn-primary h-10 cursor-pointer">
-                  Select file
-                </label>
-                <input
-                  id={fileInputId}
-                  type="file"
-                  className="hidden"
-                  accept="application/pdf"
-                  multiple
-                  onChange={async (e) => {
-                    const files = e.target.files;
-                    if (!files || files.length === 0) {
-                      setFile(null);
-                      setCompanyDocKeys([]);
-                      return;
-                    }
-                    try {
-                      if (files.length > 1) setIsMerging(true);
-                      const merged = await mergeSelectedFiles(files);
-                      setFile(merged);
-                      setCompanyDocKeys([]);
-                      setAttached(true);
-                      if (merged && !name.trim()) {
-                        setName(merged.name.replace(/\.pdf$/i, ""));
+              <div className="flex min-w-0 flex-1 flex-col gap-2">
+                <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center">
+                  <label
+                    htmlFor={fileInputId}
+                    className="sg-btn sg-btn-primary h-10 cursor-pointer"
+                  >
+                    Select file
+                  </label>
+                  <input
+                    id={fileInputId}
+                    type="file"
+                    className="hidden"
+                    accept="application/pdf,.pdf"
+                    multiple
+                    onChange={(e) => {
+                      // FileList is live — snapshot BEFORE clearing the input.
+                      const snapshot =
+                        e.target.files && e.target.files.length > 0
+                          ? Array.from(e.target.files)
+                          : [];
+                      e.target.value = "";
+                      if (snapshot.length === 0) return;
+                      const incoming = snapshot.filter(isPdfFile).map(asPdfFile);
+                      if (incoming.length === 0) {
+                        setMergeError("Please choose PDF files.");
+                        return;
                       }
-                    } finally {
-                      setIsMerging(false);
-                    }
-                  }}
-                />
-                <div className="min-w-0 text-xs text-[var(--sg-muted)]">
-                  {isLoadingCompanyDoc ? (
-                    companyDocKeys.length > 1 ? "Loading & merging documents…" : "Loading document…"
-                  ) : isMerging ? (
-                    "Merging files…"
-                  ) : file ? (
-                    <span className="truncate">
-                      {file.name}
-                      {companyDocKeys.length > 1
-                        ? ` (${companyDocKeys.length} company docs)`
-                        : ""}
-                    </span>
-                  ) : (
-                    "No file selected"
-                  )}
+                      uploadedFilesRef.current = [
+                        ...uploadedFilesRef.current,
+                        ...incoming,
+                      ];
+                      setUploadedCount(uploadedFilesRef.current.length);
+                      void syncFromSources();
+                    }}
+                  />
+                  <div className="min-w-0 text-xs text-[var(--sg-muted)]">
+                    {isLoadingCompanyDoc ? (
+                      "Loading company documents…"
+                    ) : isMerging ? (
+                      "Merging files…"
+                    ) : file ? (
+                      <span className="truncate">
+                        {file.name}
+                        {sourceSummary ? ` (${sourceSummary})` : ""}
+                      </span>
+                    ) : (
+                      "No file selected"
+                    )}
+                  </div>
                 </div>
+                {mergeError ? (
+                  <p className="text-xs text-[var(--sg-danger,#b42318)]">{mergeError}</p>
+                ) : null}
               </div>
             </div>
           </div>
@@ -727,7 +949,7 @@ function AttachmentAddRow({
         </button>
         <button
           type="button"
-          disabled={!canSave || isLoadingCompanyDoc}
+          disabled={!canSave || isLoadingCompanyDoc || isMerging}
           onClick={onSave}
           className="sg-btn sg-btn-primary h-10"
         >

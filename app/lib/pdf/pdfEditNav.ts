@@ -1,5 +1,8 @@
 export const PDF_EDIT_CHANNEL = "sg-pdf-edit";
 
+/** IndexedDB id for an optional custom document-index PDF on manual submittals. */
+export const CUSTOM_INDEX_FILE_ID = "sm-custom-index";
+
 export type PdfEditSavedMessage = {
   type: "saved";
   fileId: string;
