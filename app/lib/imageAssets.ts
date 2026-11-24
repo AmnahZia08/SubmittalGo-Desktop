@@ -1,6 +1,9 @@
 /**
  * User library for signature and company-stamp images.
  * Assets are stored as PNG in IndexedDB (transparency-friendly) and survive app updates.
+ *
+ * Signature/stamp uploads use @imgly/background-removal (lazy-loaded on first use).
+ * If that fails, a canvas paper knock-out is used as fallback. Result is always PNG.
  */
 
 const DB_NAME = "submittal-image-assets";
@@ -20,8 +23,15 @@ export type ImageAsset = {
   addedAt: number;
 };
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (typeof indexedDB === "undefined") {
+    return Promise.reject(new Error("IndexedDB is not available in this browser."));
+  }
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    let settled = false;
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -30,30 +40,121 @@ function openDb(): Promise<IDBDatabase> {
         store.createIndex("kind", "kind", { unique: false });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch {
+          // Already closing / closed.
+        }
+        dbPromise = null;
+      };
+      settled = true;
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      if (!settled) {
+        settled = true;
+        reject(req.error ?? new Error("Could not open signature library storage."));
+      }
+    };
+    req.onblocked = () => {
+      // Another tab holds an older version open; keep waiting for onsuccess/onerror.
+    };
   });
+  return dbPromise;
 }
 
-function runStore<T>(
+function isRecoverableIdbError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const name = "name" in err ? String((err as { name?: unknown }).name ?? "") : "";
+  // Closed / closing connection, or store briefly unavailable after a version change.
+  return (
+    name === "InvalidStateError" ||
+    name === "InvalidAccessError" ||
+    name === "NotFoundError" ||
+    name === "AbortError"
+  );
+}
+
+/** Run a single-request IDB op; reopen once if the cached connection was closed. */
+async function runStore<T>(
   mode: IDBTransactionMode,
   run: (store: IDBObjectStore) => IDBRequest<T>,
 ): Promise<T> {
-  return openDb().then(
-    (db) =>
-      new Promise<T>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, mode);
-        const store = tx.objectStore(STORE_NAME);
-        const req = run(store);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-        tx.oncomplete = () => db.close();
-        tx.onerror = () => {
-          db.close();
-          reject(tx.error);
-        };
-      }),
-  );
+  const attempt = (): Promise<T> =>
+    openDb().then(
+      (db) =>
+        new Promise<T>((resolve, reject) => {
+          let tx: IDBTransaction;
+          try {
+            tx = db.transaction(STORE_NAME, mode);
+          } catch (err) {
+            dbPromise = null;
+            reject(err);
+            return;
+          }
+          const store = tx.objectStore(STORE_NAME);
+          const req = run(store);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted."));
+        }),
+    );
+
+  try {
+    return await attempt();
+  } catch (err) {
+    if (!isRecoverableIdbError(err)) throw err;
+    dbPromise = null;
+    return attempt();
+  }
+}
+
+/** Multi-request write helper; never closes the shared connection. */
+async function runReadwrite(run: (store: IDBObjectStore) => void): Promise<void> {
+  const attempt = (): Promise<void> =>
+    openDb().then(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          let tx: IDBTransaction;
+          try {
+            tx = db.transaction(STORE_NAME, "readwrite");
+          } catch (err) {
+            dbPromise = null;
+            reject(err);
+            return;
+          }
+          try {
+            run(tx.objectStore(STORE_NAME));
+          } catch (err) {
+            try {
+              tx.abort();
+            } catch {
+              // ignore
+            }
+            reject(err);
+            return;
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted."));
+        }),
+    );
+
+  try {
+    await attempt();
+  } catch (err) {
+    if (!isRecoverableIdbError(err)) throw err;
+    dbPromise = null;
+    await attempt();
+  }
 }
 
 function bytesToBase64(buf: Uint8Array): string {
@@ -83,7 +184,7 @@ function looksLikeImageFile(file: File): boolean {
   const type = (file.type || "").toLowerCase();
   if (type.startsWith("image/")) return true;
   const name = file.name.trim().toLowerCase();
-  return /\.(png|jpe?g|webp|gif|bmp)$/i.test(name) || name.length === 0;
+  return /\.(png|jpe?g|webp|gif|bmp|heic|heif|tiff?)$/i.test(name) || name.length === 0;
 }
 
 async function decodeImageFile(file: File): Promise<HTMLImageElement> {
@@ -100,17 +201,112 @@ async function decodeImageFile(file: File): Promise<HTMLImageElement> {
   }
 }
 
-async function rasterToPngBase64(file: File): Promise<string> {
-  const img = await decodeImageFile(file);
-  const width = Math.max(1, img.naturalWidth || img.width);
-  const height = Math.max(1, img.naturalHeight || img.height);
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Canvas is not available.");
-  ctx.clearRect(0, 0, width, height);
-  ctx.drawImage(img, 0, 0);
+function luminance(r: number, g: number, b: number): number {
+  return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+
+function colorDistance(
+  r: number,
+  g: number,
+  b: number,
+  br: number,
+  bg: number,
+  bb: number,
+): number {
+  const dr = r - br;
+  const dg = g - bg;
+  const db = b - bb;
+  return Math.sqrt(dr * dr + dg * dg + db * db);
+}
+
+/** Sample corners to estimate paper/background color (typical photo signatures). */
+function sampleBackgroundRgb(data: Uint8ClampedArray, width: number, height: number) {
+  const points = [
+    [0, 0],
+    [width - 1, 0],
+    [0, height - 1],
+    [width - 1, height - 1],
+    [Math.floor(width / 2), 0],
+    [Math.floor(width / 2), height - 1],
+  ] as const;
+
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let n = 0;
+  for (const [x, y] of points) {
+    const i = (y * width + x) * 4;
+    // Ignore already-transparent samples.
+    if (data[i + 3]! < 16) continue;
+    rSum += data[i]!;
+    gSum += data[i + 1]!;
+    bSum += data[i + 2]!;
+    n += 1;
+  }
+  if (n === 0) return { r: 255, g: 255, b: 255 };
+  return {
+    r: Math.round(rSum / n),
+    g: Math.round(gSum / n),
+    b: Math.round(bSum / n),
+  };
+}
+
+function countTransparentRatio(data: Uint8ClampedArray): number {
+  let transparent = 0;
+  const pixels = data.length / 4;
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i]! < 16) transparent += 1;
+  }
+  return pixels === 0 ? 0 : transparent / pixels;
+}
+
+/**
+ * Knock out paper / near-background pixels so only ink or stamp pigment remains.
+ * Soft falloff keeps anti-aliased stroke edges from looking cut off.
+ */
+function removePaperBackground(imageData: ImageData): void {
+  const { data, width, height } = imageData;
+  // Already mostly transparent — leave as-is (user uploaded a cutout PNG).
+  if (countTransparentRatio(data) > 0.12) return;
+
+  const bg = sampleBackgroundRgb(data, width, height);
+  const bgLum = luminance(bg.r, bg.g, bg.b);
+
+  // Tighter on light paper; a bit looser if the photo is darker overall.
+  const colorThreshold = bgLum >= 200 ? 42 : 55;
+  const softRange = 28;
+  const whiteFloor = Math.max(210, bgLum - 8);
+
+  for (let i = 0; i < data.length; i += 4) {
+    const a = data[i + 3]!;
+    if (a < 8) {
+      data[i + 3] = 0;
+      continue;
+    }
+
+    const r = data[i]!;
+    const g = data[i + 1]!;
+    const b = data[i + 2]!;
+    const lum = luminance(r, g, b);
+    const dist = colorDistance(r, g, b, bg.r, bg.g, bg.b);
+
+    // Near paper color or very light → transparent / soft fade.
+    let alpha = a;
+    if (dist <= colorThreshold || lum >= whiteFloor) {
+      alpha = 0;
+    } else if (dist < colorThreshold + softRange) {
+      const t = (dist - colorThreshold) / softRange;
+      alpha = Math.round(a * t);
+    } else if (lum > whiteFloor - softRange) {
+      const t = (whiteFloor - lum) / softRange;
+      alpha = Math.min(alpha, Math.round(a * Math.max(0, t)));
+    }
+
+    data[i + 3] = alpha;
+  }
+}
+
+async function canvasToPngBase64(canvas: HTMLCanvasElement): Promise<string> {
   const blob = await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(
       (result) => (result ? resolve(result) : reject(new Error("Failed to encode PNG."))),
@@ -120,16 +316,109 @@ async function rasterToPngBase64(file: File): Promise<string> {
   return bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
 }
 
-/** Prefer raw PNG bytes; otherwise re-encode any decodable image as PNG. */
-async function fileToPngBase64(file: File): Promise<string> {
+/** Canvas + heuristic paper knock-out (used as fallback). */
+async function rasterToPngBase64Fallback(
+  file: File,
+  opts: { removeBackground: boolean },
+): Promise<string> {
+  const img = await decodeImageFile(file);
+  const width = Math.max(1, img.naturalWidth || img.width);
+  const height = Math.max(1, img.naturalHeight || img.height);
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("Canvas is not available.");
+  ctx.clearRect(0, 0, width, height);
+  ctx.drawImage(img, 0, 0);
+
+  if (opts.removeBackground) {
+    const imageData = ctx.getImageData(0, 0, width, height);
+    removePaperBackground(imageData);
+    ctx.putImageData(imageData, 0, 0);
+  }
+
+  return canvasToPngBase64(canvas);
+}
+
+type ImglyRemoveBackground = (
+  image: Blob | File | ImageData | ArrayBuffer | Uint8Array | URL | string,
+  configuration?: {
+    debug?: boolean;
+    model?: "isnet" | "isnet_fp16" | "isnet_quint8";
+    output?: { format?: "image/png" | "image/jpeg" | "image/webp"; type?: "foreground" };
+  },
+) => Promise<Blob>;
+
+/** Lazily load @imgly/background-removal (and its ONNX model) only on first use. */
+let imglyRemoveBackgroundPromise: Promise<ImglyRemoveBackground | null> | null = null;
+
+function loadImglyRemoveBackground(): Promise<ImglyRemoveBackground | null> {
+  if (typeof window === "undefined") return Promise.resolve(null);
+  if (!imglyRemoveBackgroundPromise) {
+    imglyRemoveBackgroundPromise = import("@imgly/background-removal")
+      .then((mod) => {
+        const candidate = (mod as { default?: unknown; removeBackground?: unknown }).default
+          ?? (mod as { removeBackground?: unknown }).removeBackground;
+        return typeof candidate === "function"
+          ? (candidate as ImglyRemoveBackground)
+          : null;
+      })
+      .catch(() => null);
+  }
+  return imglyRemoveBackgroundPromise;
+}
+
+/**
+ * Try IMG.LY ML background removal; on any failure use the canvas heuristic.
+ * The package + model are not loaded until the first signature/stamp upload.
+ */
+async function removeBackgroundToPngBase64(file: File): Promise<string> {
+  try {
+    const removeBackground = await loadImglyRemoveBackground();
+    if (!removeBackground) {
+      return rasterToPngBase64Fallback(file, { removeBackground: true });
+    }
+
+    // Smaller quantized model is enough for signatures/stamps and loads faster.
+    const blob = await removeBackground(file, {
+      model: "isnet_quint8",
+      output: { format: "image/png", type: "foreground" },
+    });
+    if (!blob || blob.size < 32) {
+      return rasterToPngBase64Fallback(file, { removeBackground: true });
+    }
+    return bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
+  } catch {
+    return rasterToPngBase64Fallback(file, { removeBackground: true });
+  }
+}
+
+/**
+ * Prefer raw PNG bytes when no processing is needed; otherwise re-encode.
+ * Signatures/stamps: ML bg removal (lazy), falling back to canvas knock-out.
+ */
+async function fileToPngBase64(
+  file: File,
+  opts: { removeBackground: boolean },
+): Promise<string> {
+  if (opts.removeBackground) {
+    return removeBackgroundToPngBase64(file);
+  }
+
   const buf = new Uint8Array(await file.arrayBuffer());
-  if (isPngMagic(buf)) return bytesToBase64(buf);
-  return rasterToPngBase64(file);
+  if (isPngMagic(buf) && !isIndexedPng(buf)) return bytesToBase64(buf);
+  return rasterToPngBase64Fallback(file, { removeBackground: false });
+}
+
+function isIndexedPng(buf: Uint8Array): boolean {
+  // IHDR color type at offset 25: 3 = indexed-color
+  return buf.length >= 26 && buf[25] === 3;
 }
 
 function displayName(file: File, kind: ImageAssetKind): string {
   const raw = file.name.trim() || kind;
-  return raw.replace(/\.(png|jpe?g|webp|gif|bmp)$/i, "").trim() || kind;
+  return raw.replace(/\.(png|jpe?g|webp|gif|bmp|heic|heif|tiff?)$/i, "").trim() || kind;
 }
 
 export function assetDataUrl(asset: Pick<ImageAsset, "mimeType" | "dataBase64">): string {
@@ -153,6 +442,8 @@ export async function addImageAssets(
 
   const prepared: ImageAsset[] = [];
   const failures: string[] = [];
+  // Signatures and stamps are usually photographed on paper — knock out the background.
+  const removeBackground = kind === "signature" || kind === "stamp";
 
   for (const file of files) {
     if (!looksLikeImageFile(file)) {
@@ -160,7 +451,7 @@ export async function addImageAssets(
       continue;
     }
     try {
-      const dataBase64 = await fileToPngBase64(file);
+      const dataBase64 = await fileToPngBase64(file, { removeBackground });
       prepared.push({
         id: crypto.randomUUID(),
         kind,
@@ -177,26 +468,15 @@ export async function addImageAssets(
   if (prepared.length === 0) {
     throw new Error(
       failures.length > 0
-        ? `Could not import: ${failures.join(", ")}. Try a PNG or JPEG.`
-        : "Only image files are allowed (PNG recommended).",
+        ? `Could not import: ${failures.join(", ")}. Try a JPG, JPEG, or PNG.`
+        : "Only image files are allowed (JPG, JPEG, PNG, WebP, …).",
     );
   }
 
-  const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    const store = tx.objectStore(STORE_NAME);
+  await runReadwrite((store) => {
     for (const asset of prepared) {
       store.put(asset);
     }
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error);
-    };
   });
 
   return prepared;

@@ -27,16 +27,24 @@ export function ImageAssetLibrary({ kind, title, onSelect, disabled = false }: P
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
+  const refresh = useCallback(async (opts?: { quiet?: boolean }) => {
+    if (!opts?.quiet) setLoading(true);
     setError(null);
     try {
-      setAssets(await listImageAssets(kind));
+      let assets: ImageAsset[];
+      try {
+        assets = await listImageAssets(kind);
+      } catch {
+        // One retry covers a briefly closed IndexedDB connection after an upload.
+        await new Promise((resolve) => window.setTimeout(resolve, 50));
+        assets = await listImageAssets(kind);
+      }
+      setAssets(assets);
     } catch {
       setAssets([]);
       setError("Could not load library.");
     } finally {
-      setLoading(false);
+      if (!opts?.quiet) setLoading(false);
     }
   }, [kind]);
 
@@ -51,12 +59,23 @@ export function ImageAssetLibrary({ kind, title, onSelect, disabled = false }: P
     if (inputRef.current) inputRef.current.value = "";
     setBusy(true);
     setError(null);
+    // Let React paint the busy message before work starts (cached uploads can finish in one tick).
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
+    const startedAt = Date.now();
     try {
       await addImageAssets(kind, selected);
-      await refresh();
+      await refresh({ quiet: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not add images.");
     } finally {
+      // Keep the status line visible long enough to read (later uploads are fast once the model is cached).
+      const minVisibleMs = 2000;
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < minVisibleMs) {
+        await new Promise((resolve) => window.setTimeout(resolve, minVisibleMs - elapsed));
+      }
       setBusy(false);
     }
   }
@@ -66,7 +85,7 @@ export function ImageAssetLibrary({ kind, title, onSelect, disabled = false }: P
     setError(null);
     try {
       await removeImageAsset(id);
-      await refresh();
+      await refresh({ quiet: true });
     } catch {
       setError("Could not remove image.");
     } finally {
@@ -92,7 +111,7 @@ export function ImageAssetLibrary({ kind, title, onSelect, disabled = false }: P
           id={inputId}
           ref={inputRef}
           type="file"
-          accept="image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif"
+          accept="image/*,.png,.jpg,.jpeg,.webp,.gif,.bmp"
           multiple
           className="hidden"
           disabled={locked}
@@ -100,7 +119,8 @@ export function ImageAssetLibrary({ kind, title, onSelect, disabled = false }: P
         />
       </div>
       <p className="mt-1 text-[11px] leading-snug text-[var(--sg-muted)]">
-        PNG recommended (keeps transparency). JPEG/WebP also work. Click a thumbnail to place it.
+        JPG, JPEG, PNG, and other images work. Paper/white backgrounds are removed
+        automatically and saved as transparent PNG. Click a thumbnail to place it.
       </p>
 
       <div className="mt-2 max-h-40 overflow-y-auto rounded-[0.75rem] border border-[var(--sg-line)] bg-white/70 p-1.5">
@@ -147,6 +167,13 @@ export function ImageAssetLibrary({ kind, title, onSelect, disabled = false }: P
           </div>
         )}
       </div>
+      {busy ? (
+        <p className="mt-1.5 text-xs text-[var(--sg-muted)]">
+          {kind === "signature"
+            ? "Uploading signature. Please wait."
+            : "Uploading stamp. Please wait."}
+        </p>
+      ) : null}
       {error ? <p className="mt-1.5 text-xs text-red-600">{error}</p> : null}
     </div>
   );

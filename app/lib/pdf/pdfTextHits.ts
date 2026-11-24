@@ -1,4 +1,5 @@
 import { ensurePdfJsWorker } from "./appendPdfPages";
+import { getPdfBytes } from "./pdfBytes";
 import { fitOverlayBoxToText, type OverlayFontId, type TextOverlay } from "./textOverlays";
 
 /** Positioned text run from pdf.js, in overlay-normalized coords (top-left, 0–1). */
@@ -69,7 +70,7 @@ export async function extractPageTextHits(
 
   await ensurePdfJsWorker();
   const { pdfjs } = await import("react-pdf");
-  const bytes = new Uint8Array(await file.arrayBuffer());
+  const bytes = await getPdfBytes(file);
   const task = pdfjs.getDocument({ data: bytes.slice() });
   const doc = (await task.promise) as unknown as PdfJsDoc;
 

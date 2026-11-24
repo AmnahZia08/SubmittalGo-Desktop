@@ -1,30 +1,35 @@
 "use client";
 
 import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { PDFDocument } from "pdf-lib";
-import { BrandMark } from "../components/Brand";
-import { PdfThumb } from "../components/PdfThumb";
-import { EditIcon, TrashIcon } from "../components/ActionIcons";
-import { CustomSubmittalLivePreview } from "../components/CustomSubmittalLivePreview";
+import { AppHeader } from "../components/AppHeader";
 import { CompanyDocumentsPicker } from "../components/CompanyDocumentsPicker";
-import { isPdfFile } from "../lib/companyDocuments";
-import { deleteFile, getFile, putFile } from "../lib/fileStore";
-import { mergePdfFiles, PdfPageAppender } from "../lib/pdf/appendPdfPages";
+import { CustomPageStrip } from "../components/CustomPageStrip";
+import {
+  CustomSubmittalLivePreview,
+  type CustomSubmittalLivePreviewHandle,
+} from "../components/CustomSubmittalLivePreview";
+import { AuthChecking, useRequireSession } from "../lib/auth/useRequireSession";
+import { validateCompanyDocumentFiles } from "../lib/companyDocuments";
+import {
+  deleteFile,
+  deleteFileKeys,
+  getFile,
+  getFileRetry,
+  listFileKeys,
+  putFile,
+} from "../lib/fileStore";
+import { PdfPageAppender } from "../lib/pdf/appendPdfPages";
 import { compressPdfUnderMaxBytes } from "../lib/pdf/compressPdf";
+import { asPdfFile, getPdfPageCount, mergeSelectedFiles } from "../lib/pdf/pdfFiles";
+import { getPdfBytes } from "../lib/pdf/pdfBytes";
 import { openPdfEditTab, subscribePdfEditSaved } from "../lib/pdf/pdfEditNav";
-
-function PageLoading() {
-  return (
-    <div className="sg-page">
-      <div className="sg-shell flex flex-1 items-center justify-center">
-        <div className="sg-checking text-sm text-[var(--sg-muted)]">Loading…</div>
-      </div>
-    </div>
-  );
-}
-const CUSTOM_STORAGE_KEY = "cs_submittal_v1";
+import { useBodyScrollLock } from "../lib/useBodyScrollLock";
+import {
+  CUSTOM_STORAGE_KEY,
+  type PersistedCustomSubmittal,
+} from "../lib/customSubmittalStore";
 
 type PageNode = {
   id: string;
@@ -34,77 +39,6 @@ type PageNode = {
   pageNumber: number; // 1-based
   sourceName: string;
 };
-
-type PersistedNode = {
-  id: string;
-  storeId: string;
-  pageNumber: number;
-  sourceName: string;
-};
-
-type PersistedCustomSubmittal = {
-  templateStoreId: string | null;
-  templateName: string | null;
-  nodes: PersistedNode[];
-};
-
-async function getPdfPageCount(file: File): Promise<number> {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-  return doc.getPageCount();
-}
-
-/** Normalize to application/pdf so IndexedDB-restored files (empty type) still merge. */
-function asPdfFile(file: File): File {
-  if (file.type === "application/pdf") return file;
-  return new File([file], file.name, {
-    type: "application/pdf",
-    lastModified: file.lastModified || Date.now(),
-  });
-}
-
-async function mergeSelectedFiles(files: File[]): Promise<File | null> {
-  const pdfs = files.filter(isPdfFile).map(asPdfFile);
-  if (pdfs.length === 0) return null;
-  if (pdfs.length === 1) return pdfs[0] ?? null;
-
-  const mergedBytes = await mergePdfFiles(pdfs);
-  const mergedBuf = mergedBytes.buffer.slice(
-    mergedBytes.byteOffset,
-    mergedBytes.byteOffset + mergedBytes.byteLength,
-  ) as ArrayBuffer;
-  const baseName = pdfs[0]?.name?.replace(/\.pdf$/i, "") || "merged";
-  const mergedName = `${baseName}-merged-${pdfs.length}.pdf`;
-  return new File([mergedBuf], mergedName, {
-    type: "application/pdf",
-    lastModified: Date.now(),
-  });
-}
-
-function InsertControl({
-  onClick,
-  disabled,
-}: {
-  onClick: () => void;
-  disabled?: boolean;
-}) {
-  return (
-    <div className="mx-2 flex h-[210px] items-center justify-center">
-      <div className="h-px flex-1 bg-[var(--sg-line)]" />
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={onClick}
-        className="sg-btn sg-btn-secondary sg-btn-icon mx-2 shrink-0 rounded-full"
-        aria-label="Insert document here"
-        title="Insert document here"
-      >
-        +
-      </button>
-      <div className="h-px flex-1 bg-[var(--sg-line)]" />
-    </div>
-  );
-}
 
 function UploadModal({
   open,
@@ -135,6 +69,7 @@ function UploadModal({
     () => [...companyFiles, ...uploadedFiles],
     [companyFiles, uploadedFiles],
   );
+  useBodyScrollLock(open);
 
   useEffect(() => {
     if (!open) {
@@ -143,14 +78,7 @@ function UploadModal({
       setUploadedFiles([]);
       setUploadError(null);
       if (inputRef.current) inputRef.current.value = "";
-      return;
     }
-
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = previousOverflow;
-    };
   }, [open]);
 
   if (!open) return null;
@@ -188,7 +116,6 @@ function UploadModal({
           <CompanyDocumentsPicker
             selectedIds={companyDocKeys}
             disabled={isBusy}
-            hint="Select company docs and/or upload from your computer — all PDFs are merged into one insert."
             onSelectionChange={(ids, files) => {
               setCompanyDocKeys(ids);
               setCompanyFiles(files);
@@ -200,28 +127,30 @@ function UploadModal({
             <label className="sg-label" htmlFor={fileInputId}>
               Or upload files for this insert only
             </label>
+            <label htmlFor={fileInputId} className="sg-btn sg-btn-secondary mt-1 cursor-pointer">
+              Choose file
+            </label>
             <input
               id={fileInputId}
               ref={inputRef}
               type="file"
               accept="application/pdf,.pdf"
               multiple
-              className="block w-full text-sm file:mr-4 file:rounded-[0.9rem] file:border-0 file:bg-[var(--sg-accent)] file:px-4 file:py-2 file:text-sm file:font-semibold file:text-white hover:file:opacity-90"
+              className="sr-only"
               onChange={(e) => {
-                // FileList is live — snapshot BEFORE clearing the input.
-                const snapshot =
-                  e.target.files && e.target.files.length > 0
-                    ? Array.from(e.target.files)
-                    : [];
+                const files = e.target.files ? Array.from(e.target.files) : [];
                 e.target.value = "";
                 setUploadError(null);
-                if (snapshot.length === 0) return;
-                const incoming = snapshot.filter(isPdfFile).map(asPdfFile);
-                if (incoming.length === 0) {
-                  setUploadError("Please choose PDF files.");
-                  return;
+                if (files.length === 0) return;
+                try {
+                  const { accepted, skippedMessage } = validateCompanyDocumentFiles(files);
+                  setUploadedFiles((prev) => [...prev, ...accepted]);
+                  setUploadError(skippedMessage);
+                } catch (err) {
+                  setUploadError(
+                    err instanceof Error ? err.message : "Only PDF files are allowed.",
+                  );
                 }
-                setUploadedFiles((prev) => [...prev, ...incoming]);
               }}
             />
             <div className="mt-2 text-xs text-[var(--sg-muted)]">
@@ -233,7 +162,7 @@ function UploadModal({
                         ? `: ${selectedFiles[0].name}`
                         : ""
                   }`
-                : "Company docs and computer uploads are merged. No document selected."}
+                : "PDF only. No document selected."}
             </div>
             {uploadError ? (
               <p className="mt-1.5 text-xs text-[var(--sg-danger,#b42318)]">{uploadError}</p>
@@ -269,13 +198,14 @@ function UploadModal({
 
 export default function CustomSubmittalPage() {
   return (
-    <Suspense fallback={<PageLoading />}>
+    <Suspense fallback={<AuthChecking />}>
       <CustomSubmittalInner />
     </Suspense>
   );
 }
 
 function CustomSubmittalInner() {
+  const { session, checking } = useRequireSession();
   const searchParams = useSearchParams();
   const router = useRouter();
   const [templateFile, setTemplateFile] = useState<File | null>(null);
@@ -290,6 +220,12 @@ function CustomSubmittalInner() {
   const [insertModalOpen, setInsertModalOpen] = useState(false);
   const [insertAfterIndex, setInsertAfterIndex] = useState<number | null>(null);
   const [isInserting, setIsInserting] = useState(false);
+  const previewRef = useRef<CustomSubmittalLivePreviewHandle>(null);
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
+  const templateStoreIdRef = useRef(templateStoreId);
+  templateStoreIdRef.current = templateStoreId;
+  const templateInputId = useId();
 
   const canInsert = useMemo(() => nodes.length > 0 && !isLoadingTemplate, [nodes.length, isLoadingTemplate]);
   const canDownload = useMemo(
@@ -328,7 +264,11 @@ function CustomSubmittalInner() {
           const cached = fileCache.get(storeId);
           if (cached) return cached;
           const file = await getFile(storeId);
-          if (file) fileCache.set(storeId, file);
+          if (file) {
+            const normalized = asPdfFile(file);
+            fileCache.set(storeId, normalized);
+            return normalized;
+          }
           return file;
         }
 
@@ -385,25 +325,30 @@ function CustomSubmittalInner() {
   }, [hydrated, nodes, templateStoreId, templateFile]);
 
   const applyEditedFile = useCallback(async (fileId: string, nodeId?: string) => {
-    const edited = await getFile(fileId);
+    const edited = await getFileRetry(fileId);
     if (!edited) return;
+    const normalized = asPdfFile(edited);
+    const target = nodeId
+      ? nodesRef.current.find((n) => n.id === nodeId)
+      : nodesRef.current.find((n) => n.storeId === fileId);
+    // Prefer the node's storeId; fall back to fileId when editing in place.
+    // Legacy cs-edit-* staging ids are copied onto the node storeId below.
+    const storeId =
+      target?.storeId ?? (fileId.startsWith("cs-edit-") ? undefined : fileId);
+    if (!storeId) return;
 
-    let storeIdToBump: string | null = null;
-    setNodes((prev) => {
-      const target = nodeId ? prev.find((n) => n.id === nodeId) : undefined;
-      if (!target) return prev;
-      storeIdToBump = target.storeId;
-      return prev.map((n) => (n.storeId === target.storeId ? { ...n, file: edited } : n));
-    });
-
-    if (storeIdToBump) {
-      const storeId = storeIdToBump;
-      await putFile(storeId, edited);
-      setFileRevisions((revs) => ({
-        ...revs,
-        [storeId]: (revs[storeId] ?? 0) + 1,
-      }));
+    setNodes((prev) =>
+      prev.map((n) => (n.storeId === storeId ? { ...n, file: normalized } : n)),
+    );
+    if (templateStoreIdRef.current === storeId) setTemplateFile(normalized);
+    if (fileId !== storeId) {
+      await putFile(storeId, normalized);
+      void deleteFile(fileId).catch(() => undefined);
     }
+    setFileRevisions((revs) => ({
+      ...revs,
+      [storeId]: (revs[storeId] ?? 0) + 1,
+    }));
   }, []);
 
   useEffect(() => {
@@ -423,12 +368,13 @@ function CustomSubmittalInner() {
   }, [searchParams, router, applyEditedFile]);
 
   async function editNode(node: PageNode) {
-    const stagingId = `cs-edit-${node.id}`;
     setEditingNodeId(node.id);
     try {
-      await putFile(stagingId, node.file);
+      // Edit the shared storeId in place so Download sees burns even if the
+      // BroadcastChannel notify is missed (in-memory nodes still refresh on notify).
+      await putFile(node.storeId, asPdfFile(node.file));
       openPdfEditTab({
-        fileId: stagingId,
+        fileId: node.storeId,
         returnTo: "/custom-submittal",
         nodeId: node.id,
         name: node.sourceName,
@@ -441,22 +387,28 @@ function CustomSubmittalInner() {
 
   const loadTemplate = useCallback(async (file: File) => {
     setIsLoadingTemplate(true);
+    const previousIds = new Set<string>();
+    if (templateStoreIdRef.current) previousIds.add(templateStoreIdRef.current);
+    for (const n of nodesRef.current) previousIds.add(n.storeId);
     try {
-      const pageCount = await getPdfPageCount(file);
-      const sourceName = file.name || "template.pdf";
+      const normalized = asPdfFile(file);
+      const pageCount = await getPdfPageCount(normalized);
+      const sourceName = normalized.name || "template.pdf";
       const storeId = `cs-doc-${crypto.randomUUID()}`;
-      await putFile(storeId, file);
-      setTemplateFile(file);
+      await putFile(storeId, normalized);
+      setTemplateFile(normalized);
       setTemplateStoreId(storeId);
       setNodes(
         Array.from({ length: pageCount }, (_, idx) => ({
           id: `${crypto.randomUUID()}-tpl-${idx + 1}`,
           storeId,
-          file,
+          file: normalized,
           pageNumber: idx + 1,
           sourceName,
         })),
       );
+      previousIds.delete(storeId);
+      await deleteFileKeys([...previousIds]);
     } finally {
       setIsLoadingTemplate(false);
     }
@@ -497,13 +449,21 @@ function CustomSubmittalInner() {
     const appender = new PdfPageAppender();
     try {
       const out = await PDFDocument.create();
-      const bytesByFile = new WeakMap<File, Uint8Array>();
+      // Prefer IndexedDB over in-memory node.file so edits survive notify races.
+      const fileByStoreId = new Map<string, File>();
+      for (const n of nodes) {
+        if (fileByStoreId.has(n.storeId)) continue;
+        const stored = await getFile(n.storeId);
+        fileByStoreId.set(n.storeId, stored ? asPdfFile(stored) : asPdfFile(n.file));
+      }
+      const bytesByStoreId = new Map<string, Uint8Array>();
 
       for (const n of nodes) {
-        let bytes = bytesByFile.get(n.file);
+        let bytes = bytesByStoreId.get(n.storeId);
         if (!bytes) {
-          bytes = new Uint8Array(await n.file.arrayBuffer());
-          bytesByFile.set(n.file, bytes);
+          const file = fileByStoreId.get(n.storeId)!;
+          bytes = await getPdfBytes(file);
+          bytesByStoreId.set(n.storeId, bytes);
         }
         await appender.appendPages(out, bytes, [n.pageNumber]);
       }
@@ -542,7 +502,17 @@ function CustomSubmittalInner() {
   }
 
   function deletePageAtIndex(idx: number) {
-    setNodes((prev) => prev.filter((_, i) => i !== idx));
+    setNodes((prev) => {
+      const removed = prev[idx];
+      const next = prev.filter((_, i) => i !== idx);
+      if (removed) {
+        const stillUsed =
+          next.some((n) => n.storeId === removed.storeId) ||
+          removed.storeId === templateStoreIdRef.current;
+        if (!stillUsed) void deleteFile(removed.storeId).catch(() => undefined);
+      }
+      return next;
+    });
   }
 
   async function clearAll() {
@@ -559,133 +529,106 @@ function CustomSubmittalInner() {
     setInsertModalOpen(false);
     setInsertAfterIndex(null);
     localStorage.removeItem(CUSTOM_STORAGE_KEY);
-    await Promise.all([...storeIds].map((id) => deleteFile(id).catch(() => undefined)));
+    const extra = (await listFileKeys()).filter(
+      (id) => id.startsWith("cs-edit-") || id.startsWith("cs-doc-"),
+    );
+    await deleteFileKeys([...new Set([...storeIds, ...extra])]);
+  }
+
+  if (checking || !session) {
+    return <AuthChecking />;
   }
 
   if (!hydrated) {
-    return <PageLoading />;
+    return <AuthChecking />;
   }
 
   return (
     <>
       <div className="sg-page">
+        <AppHeader active="custom" />
         <div className="sg-shell sg-shell-fluid flex min-h-0 flex-1 flex-col">
           <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(15rem,min(48vw,28rem))] items-stretch gap-4">
-            <div className="sg-panel min-h-0 min-w-0 overflow-x-auto overflow-y-auto">
-            <div className="flex flex-col gap-5 sm:flex-row sm:items-start sm:justify-between">
-              <div>
-                <BrandMark href="/submittal-go" />
-                <h1 className="sg-title mt-5">Custom Submittal</h1>
+            <div className="flex min-h-0 min-w-0 flex-col gap-2 overflow-x-auto overflow-y-auto">
+            <div className="sg-panel flex flex-col gap-3">
+              <div className="min-w-0">
+                <h1 className="sg-title">Custom submittal</h1>
                 <p className="sg-subtitle">Upload a template submittal, insert pages, then download.</p>
               </div>
               <div className="flex flex-wrap gap-2">
-                <Link href="/submittal-go" className="sg-btn sg-btn-secondary h-10">
-                  Back
-                </Link>
                 <button
                   type="button"
                   onClick={() => void clearAll()}
-                  className="sg-btn sg-btn-secondary h-10"
+                  className="sg-btn sg-btn-ghost"
                 >
                   Clear
+                </button>
+                <button
+                  type="button"
+                  disabled={!canDownload}
+                  onClick={downloadCombinedPdf}
+                  className="sg-btn sg-btn-primary"
+                >
+                  {isDownloading ? "Preparing download…" : "Download PDF"}
                 </button>
               </div>
             </div>
 
-            <div className="sg-divider" />
+            <div className="sg-panel flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex min-w-0 flex-wrap items-center gap-3">
+                <label htmlFor={templateInputId} className="sg-btn sg-btn-secondary cursor-pointer">
+                  Choose file
+                </label>
+                <input
+                  id={templateInputId}
+                  type="file"
+                  accept="application/pdf"
+                  className="sr-only"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0] ?? null;
+                    e.target.value = "";
+                    if (!file) return;
+                    await loadTemplate(file);
+                  }}
+                />
+                <div className="text-xs text-[var(--sg-muted)]">
+                  {isLoadingTemplate
+                    ? "Reading template…"
+                    : templateFile
+                      ? `Loaded: ${templateFile.name}`
+                      : ""}
+                </div>
+              </div>
+            </div>
 
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <input
-                type="file"
-                accept="application/pdf"
-                className="block w-full text-sm file:mr-4 file:rounded-[0.9rem] file:border-0 file:bg-[var(--sg-accent)] file:px-4 file:py-2 file:text-sm file:font-semibold file:text-white hover:file:opacity-90"
-                onChange={async (e) => {
-                  const file = e.target.files?.[0] ?? null;
-                  if (!file) return;
-                  await loadTemplate(file);
+            <div className="sg-panel">
+              <CustomPageStrip
+                nodes={nodes}
+                editingNodeId={editingNodeId}
+                canInsert={canInsert}
+                onReorder={setNodes}
+                onEdit={(node) => void editNode(node)}
+                onRemove={deletePageAtIndex}
+                onSelect={(node) => previewRef.current?.scrollToNode(node.id)}
+                onInsertAfter={(idx) => {
+                  setInsertAfterIndex(idx);
+                  setInsertModalOpen(true);
                 }}
               />
-              <button
-                type="button"
-                disabled={!canDownload}
-                onClick={downloadCombinedPdf}
-                className="sg-btn sg-btn-primary shrink-0"
-              >
-                {isDownloading ? "Preparing download…" : "Download submittal"}
-              </button>
-            </div>
-            <div className="mt-2 text-xs text-[var(--sg-muted)]">
-              {isLoadingTemplate
-                ? "Reading template…"
-                : templateFile
-                  ? `Loaded: ${templateFile.name}`
-                  : ""}
-            </div>
-
-            <div className="mt-8">
-              {nodes.length === 0 ? (
-                <div className="sg-empty">Attach a template submittal to see page thumbnails.</div>
-              ) : (
-                <div className="mt-2 flex flex-wrap items-start">
-                  {nodes.map((n, idx) => (
-                    <div key={n.id} className="flex items-start">
-                      <div className="flex flex-col">
-                        <div className="group relative">
-                          <PdfThumb
-                            file={n.file}
-                            pageNumber={n.pageNumber}
-                            width={130}
-                            showPageLabel
-                            className="rounded-[1rem] border border-[var(--sg-line)] bg-white p-2 shadow-sm"
-                          />
-                          <div className="pointer-events-none absolute inset-0 rounded-[1rem] bg-[color-mix(in_oklab,var(--sg-ink)_0%,transparent)] transition-colors group-hover:bg-[color-mix(in_oklab,var(--sg-ink)_8%,transparent)]" />
-                          <div className="absolute right-2 top-2 hidden gap-1 group-hover:flex">
-                            <button
-                              type="button"
-                              disabled={editingNodeId === n.id}
-                              onClick={() => void editNode(n)}
-                              className="sg-icon-action rounded-full shadow-sm"
-                              aria-label={`Edit page ${idx + 1}`}
-                              title="Edit"
-                            >
-                              <EditIcon />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => deletePageAtIndex(idx)}
-                              className="sg-icon-action sg-icon-action-danger rounded-full shadow-sm"
-                              aria-label={`Remove page ${idx + 1}`}
-                              title="Remove page"
-                            >
-                              <TrashIcon />
-                            </button>
-                          </div>
-                        </div>
-                        <div className="mt-2 max-w-[150px] truncate text-[11px] text-[var(--sg-muted)]">
-                          {n.sourceName}
-                        </div>
-                      </div>
-
-                      <InsertControl
-                        disabled={!canInsert}
-                        onClick={() => {
-                          setInsertAfterIndex(idx);
-                          setInsertModalOpen(true);
-                        }}
-                      />
-                    </div>
-                  ))}
-                </div>
-              )}
             </div>
             </div>
 
             <CustomSubmittalLivePreview
+              ref={previewRef}
               nodes={nodes}
               revisionKey={previewRevisionKey}
               onEditNode={(node) => {
                 const full = nodes.find((n) => n.id === node.id);
                 if (full) void editNode(full);
+              }}
+              onRemoveNode={(node) => {
+                const idx = nodes.findIndex((n) => n.id === node.id);
+                if (idx >= 0) deletePageAtIndex(idx);
               }}
             />
           </div>

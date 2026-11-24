@@ -1,6 +1,9 @@
 export const PDF_EDIT_CHANNEL = "sg-pdf-edit";
 
-/** IndexedDB id for an optional custom document-index PDF on manual submittals. */
+/** IndexedDB id for the staged full-submittal preview when editing generated pages. */
+export const PREVIEW_EDIT_FILE_ID = "sm-live-preview-edit";
+
+/** IndexedDB id for an optional user-uploaded document index PDF. */
 export const CUSTOM_INDEX_FILE_ID = "sm-custom-index";
 
 export type PdfEditSavedMessage = {
@@ -22,7 +25,8 @@ export function openPdfEditTab(opts: {
   if (opts.name) params.set("name", opts.name);
   if (opts.nodeId) params.set("nodeId", opts.nodeId);
   if (opts.page != null && opts.page > 0) params.set("page", String(opts.page));
-  window.open(`/pdf-edit?${params.toString()}`, "_blank");
+  // Same window — desktop should not spawn a second Electron/browser tab.
+  window.location.assign(`/pdf-edit?${params.toString()}`);
 }
 
 export function notifyPdfEditSaved(fileId: string, nodeId?: string) {

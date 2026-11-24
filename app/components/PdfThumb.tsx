@@ -1,36 +1,10 @@
 "use client";
 
-import { useEffect } from "react";
-import dynamic from "next/dynamic";
+import { useEffect, useState } from "react";
+import { getPdfBytes } from "../lib/pdf/pdfBytes";
+import { ReactPdfDocument, ReactPdfPage, ensurePdfWorker } from "./ReactPdf";
 
-const ReactPdfDocument = dynamic(
-  async () => {
-    const mod = await import("react-pdf");
-    return mod.Document;
-  },
-  { ssr: false },
-);
-
-const ReactPdfPage = dynamic(
-  async () => {
-    const mod = await import("react-pdf");
-    return mod.Page;
-  },
-  { ssr: false },
-);
-
-let pdfWorkerConfigured = false;
-
-/** Configure pdf.js worker once for browser PDF previews. */
-export async function ensurePdfWorker() {
-  if (pdfWorkerConfigured || typeof window === "undefined") return;
-  const { pdfjs } = await import("react-pdf");
-  pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-    "pdfjs-dist/build/pdf.worker.min.mjs",
-    import.meta.url,
-  ).toString();
-  pdfWorkerConfigured = true;
-}
+export { ensurePdfWorker } from "./ReactPdf";
 
 type PdfThumbProps = {
   file: File;
@@ -57,12 +31,39 @@ export function PdfThumb({
   showPageLabel = false,
   fit = "thumb",
 }: PdfThumbProps) {
+  const [source, setSource] = useState<{ data: Uint8Array } | null>(null);
+  const [failed, setFailed] = useState(false);
+
   useEffect(() => {
     void ensurePdfWorker();
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    setSource(null);
+    setFailed(false);
+    void getPdfBytes(file)
+      .then((bytes) => {
+        if (cancelled) return;
+        // Fresh copy: pdf.js may transfer/detach the buffer it receives.
+        setSource({ data: bytes.slice() });
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [file]);
+
   const thumbHeight = Math.round(width * (180 / 130));
   const placeholderHeight = fit === "page" ? Math.round(width * 1.294) : thumbHeight;
+  const placeholder = (
+    <div
+      className="animate-pulse rounded-lg bg-[var(--sg-accent-soft)]"
+      style={{ width, height: placeholderHeight }}
+    />
+  );
 
   const page = (
     <ReactPdfPage
@@ -70,12 +71,7 @@ export function PdfThumb({
       width={width}
       renderAnnotationLayer={false}
       renderTextLayer={false}
-      loading={
-        <div
-          className="animate-pulse rounded-lg bg-[var(--sg-accent-soft)]"
-          style={{ width, height: placeholderHeight }}
-        />
-      }
+      loading={placeholder}
     />
   );
 
@@ -86,34 +82,40 @@ export function PdfThumb({
         "shrink-0 overflow-hidden rounded-[0.75rem] border border-[var(--sg-line)] bg-white"
       }
     >
-      <ReactPdfDocument
-        file={file}
-        loading={
-          <div
-            className="animate-pulse rounded-lg bg-[var(--sg-accent-soft)]"
-            style={{ width, height: placeholderHeight }}
-          />
-        }
-        error={
-          <div
-            className="flex items-center justify-center rounded-lg bg-[var(--sg-warn-soft)] p-2 text-center text-[10px] text-[var(--sg-warn)]"
-            style={{ width, height: placeholderHeight }}
-          >
-            Preview unavailable
-          </div>
-        }
-      >
-        {fit === "page" ? (
-          page
-        ) : (
-          <div
-            className="flex items-center justify-center"
-            style={{ width, minHeight: thumbHeight }}
-          >
-            {page}
-          </div>
-        )}
-      </ReactPdfDocument>
+      {failed ? (
+        <div
+          className="flex items-center justify-center rounded-lg bg-[var(--sg-warn-soft)] p-2 text-center text-[10px] text-[var(--sg-warn)]"
+          style={{ width, height: placeholderHeight }}
+        >
+          Preview unavailable
+        </div>
+      ) : !source ? (
+        placeholder
+      ) : (
+        <ReactPdfDocument
+          file={source}
+          loading={placeholder}
+          error={
+            <div
+              className="flex items-center justify-center rounded-lg bg-[var(--sg-warn-soft)] p-2 text-center text-[10px] text-[var(--sg-warn)]"
+              style={{ width, height: placeholderHeight }}
+            >
+              Preview unavailable
+            </div>
+          }
+        >
+          {fit === "page" ? (
+            page
+          ) : (
+            <div
+              className="flex items-center justify-center"
+              style={{ width, minHeight: thumbHeight }}
+            >
+              {page}
+            </div>
+          )}
+        </ReactPdfDocument>
+      )}
       {showPageLabel ? (
         <div className="truncate px-1 py-1 text-center text-[10px] text-[var(--sg-muted)]">
           Page {pageNumber}
@@ -121,4 +123,8 @@ export function PdfThumb({
       ) : null}
     </div>
   );
+}
+
+export function pdfThumbPlaceholderHeight(width: number, fit: "thumb" | "page" = "thumb") {
+  return fit === "page" ? Math.round(width * 1.294) : Math.round(width * (180 / 130));
 }

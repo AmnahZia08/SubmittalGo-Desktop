@@ -1,17 +1,21 @@
-import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
 import {
+  PDFDocument,
+  StandardFonts,
   popGraphicsState,
   pushGraphicsState,
+  rgb,
   rotateDegrees,
   translate,
+  type PDFFont,
+  type PDFPage,
 } from "pdf-lib";
-import fontkit from "@pdf-lib/fontkit";
 import { ensurePdfJsWorker } from "./appendPdfPages";
 import { compressPdfUnderMaxBytes } from "./compressPdf";
 
 /** PDF-safe font families available without embedding custom files. */
-export type OverlayFontId = "helvetica" | "times" | "courier" | "custom";
+export type OverlayFontId = "helvetica" | "times" | "courier";
 export type OverlayTextAlign = "left" | "center" | "right";
+export type OverlayKind = "text" | "signature" | "stamp";
 
 export const OVERLAY_FONTS: { id: OverlayFontId; label: string; css: string }[] = [
   { id: "helvetica", label: "Helvetica", css: "Helvetica, Arial, sans-serif" },
@@ -19,7 +23,8 @@ export const OVERLAY_FONTS: { id: OverlayFontId; label: string; css: string }[] 
   { id: "courier", label: "Courier", css: '"Courier New", Courier, monospace' },
 ];
 
-export type OverlayKind = "text" | "signature" | "stamp";
+/** Degrees stepped each time the rotate control is clicked. */
+export const OVERLAY_ROTATE_STEP = 15;
 
 export type TextOverlay = {
   id: string;
@@ -41,13 +46,6 @@ export type TextOverlay = {
   fontSize: number;
   /** Standard PDF font family. */
   fontFamily?: OverlayFontId;
-  /**
-   * Desktop: embedded system/custom font (TTF/OTF) as base64.
-   * When set, pdf-lib embeds this font instead of a StandardFont.
-   */
-  customFontBase64?: string;
-  /** CSS family name used in the live overlay preview for a custom font. */
-  customFontCss?: string;
   /** Hex color, e.g. #102033 */
   color: string;
   /**
@@ -71,16 +69,9 @@ export type TextOverlay = {
   imageMime?: "image/png" | "image/jpeg";
   /** Optional date line drawn under a signature image. */
   dateText?: string;
-  /** Clockwise rotation in degrees (0–360). */
+  /** Clockwise rotation in degrees around the box center. */
   rotation?: number;
 };
-
-export function resolveOverlayRotation(overlay: Pick<TextOverlay, "rotation">): number {
-  const raw = overlay.rotation ?? 0;
-  if (!Number.isFinite(raw)) return 0;
-  const normalized = ((raw % 360) + 360) % 360;
-  return normalized;
-}
 
 export function resolveOverlayKind(overlay: Pick<TextOverlay, "kind">): OverlayKind {
   return overlay.kind ?? "text";
@@ -91,9 +82,18 @@ export function isImageOverlay(overlay: Pick<TextOverlay, "kind" | "imageBase64"
   return (kind === "signature" || kind === "stamp") && Boolean(overlay.imageBase64);
 }
 
-export function overlayHasBurnContent(overlay: TextOverlay): boolean {
+export function overlayHasBurnableContent(overlay: TextOverlay): boolean {
   if (isImageOverlay(overlay)) return true;
   return overlay.text.trim().length > 0;
+}
+
+export function normalizeOverlayRotation(degrees: number): number {
+  const n = ((degrees % 360) + 360) % 360;
+  return n === 0 ? 0 : n;
+}
+
+export function resolveOverlayRotation(overlay: Pick<TextOverlay, "rotation">): number {
+  return normalizeOverlayRotation(overlay.rotation ?? 0);
 }
 
 export function resolveOverlayFontId(overlay: Pick<TextOverlay, "fontFamily">): OverlayFontId {
@@ -122,10 +122,7 @@ export function alignedLineX(
   return boxLeft + pad;
 }
 
-export function overlayFontCss(
-  overlay: Pick<TextOverlay, "fontFamily" | "customFontCss">,
-): string {
-  if (overlay.customFontCss) return overlay.customFontCss;
+export function overlayFontCss(overlay: Pick<TextOverlay, "fontFamily">): string {
   const id = resolveOverlayFontId(overlay);
   return OVERLAY_FONTS.find((f) => f.id === id)?.css ?? OVERLAY_FONTS[0].css;
 }
@@ -248,7 +245,7 @@ function pickStandardFont(overlay: TextOverlay): StandardFonts {
 }
 
 function canvasFontStyle(
-  overlay: Pick<TextOverlay, "bold" | "italic" | "fontFamily" | "customFontCss">,
+  overlay: Pick<TextOverlay, "bold" | "italic" | "fontFamily">,
   size: number,
 ): string {
   const weight = overlay.bold ? "bold" : "normal";
@@ -435,94 +432,117 @@ async function drawOverlayOnPage(
   }
 
   try {
-  if (isImageOverlay(overlay) && overlay.imageBase64) {
-    const bytes = base64ToBytes(overlay.imageBase64);
-    const image =
-      overlay.imageMime === "image/jpeg"
-        ? await pdfDoc.embedJpg(bytes)
-        : await pdfDoc.embedPng(bytes);
-    const layout = imageLayout(overlay, boxW, boxH);
-    const imageBottom = topY - layout.imageH;
-    page.drawImage(image, {
-      x: originX,
-      y: imageBottom,
-      width: layout.imageW,
-      height: layout.imageH,
-    });
-    if (layout.hasDate && overlay.dateText && font) {
-      const size = Math.max(2, overlay.fontSize);
-      const { r, g, b } = hexToRgb01(overlay.color || "#102033");
-      const label = overlay.dateText.trim();
-      const textW = font.widthOfTextAtSize(label, size);
-      const textX = originX + Math.max(0, (boxW - textW) / 2);
-      // PDF y grows upward; place the date just below the image.
-      const dateBaseline = imageBottom - Math.max(2, size * 0.2) - size;
-      page.drawText(label, {
+    if (isImageOverlay(overlay) && overlay.imageBase64) {
+      const bytes = base64ToBytes(overlay.imageBase64);
+      let image;
+      try {
+        image =
+          overlay.imageMime === "image/jpeg"
+            ? await pdfDoc.embedJpg(bytes)
+            : await pdfDoc.embedPng(bytes);
+      } catch (err) {
+        // Fall back: some PNGs (palette, odd color types) fail embed — rasterize via canvas.
+        if (overlay.imageMime === "image/jpeg") throw err;
+        const htmlImage = await loadHtmlImage(
+          `data:image/png;base64,${overlay.imageBase64}`,
+        );
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, htmlImage.naturalWidth || htmlImage.width);
+        canvas.height = Math.max(1, htmlImage.naturalHeight || htmlImage.height);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw err;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(htmlImage, 0, 0);
+        const blob = await new Promise<Blob>((resolve, reject) => {
+          canvas.toBlob(
+            (result) =>
+              result ? resolve(result) : reject(new Error("Failed to re-encode signature PNG.")),
+            "image/png",
+          );
+        });
+        image = await pdfDoc.embedPng(new Uint8Array(await blob.arrayBuffer()));
+      }
+      const layout = imageLayout(overlay, boxW, boxH);
+      const imageBottom = topY - layout.imageH;
+      page.drawImage(image, {
+        x: originX,
+        y: imageBottom,
+        width: layout.imageW,
+        height: layout.imageH,
+      });
+      if (layout.hasDate && overlay.dateText && font) {
+        const size = Math.max(2, overlay.fontSize);
+        const { r, g, b } = hexToRgb01(overlay.color || "#102033");
+        const label = overlay.dateText.trim();
+        const textW = font.widthOfTextAtSize(label, size);
+        const textX = originX + Math.max(0, (boxW - textW) / 2);
+        const dateBaseline = imageBottom - Math.max(2, size * 0.2) - size;
+        page.drawText(label, {
+          x: textX,
+          y: Math.max(0, dateBaseline),
+          size,
+          font,
+          color: rgb(r, g, b),
+        });
+      }
+      return;
+    }
+
+    if (!font) return;
+    const size = Math.max(2, overlay.fontSize);
+    const lines = overlayLines(overlay.text).map((l) => l || " ");
+    const lineHeight = size * (lines.length > 1 ? 1.25 : 1.05);
+    const pad = 0;
+    const measuredW = Math.max(
+      8,
+      ...lines.map((line) => font.widthOfTextAtSize(line, size) + 1),
+    );
+    const drawW = Math.max(boxW, measuredW + pad * 2);
+    const drawH = Math.max(boxH, lines.length * lineHeight + pad * 2);
+    const textX = originX;
+    const textTop = topY;
+    const borderW = overlay.borderWidth ?? 0;
+
+    if (overlay.backgroundColor || borderW > 0) {
+      const bg = overlay.backgroundColor ? hexToRgb01(overlay.backgroundColor) : null;
+      const bc = borderW > 0 ? hexToRgb01(overlay.borderColor || "#102033") : null;
+      page.drawRectangle({
         x: textX,
-        y: Math.max(0, dateBaseline),
+        y: textTop - drawH,
+        width: drawW,
+        height: drawH,
+        ...(bg ? { color: rgb(bg.r, bg.g, bg.b) } : {}),
+        ...(bc
+          ? { borderColor: rgb(bc.r, bc.g, bc.b), borderWidth: borderW }
+          : {}),
+      });
+    }
+
+    const { r, g, b } = hexToRgb01(overlay.color);
+    const color = rgb(r, g, b);
+    const align = resolveOverlayTextAlign(overlay);
+    const innerW = Math.max(0, drawW - pad * 2);
+    lines.forEach((line, i) => {
+      const baseline = textTop - pad - size - i * lineHeight;
+      if (baseline < textTop - drawH) return;
+      const lineW = font.widthOfTextAtSize(line || " ", size);
+      const lineX = alignedLineX(align, textX, pad, innerW, lineW);
+      page.drawText(line, {
+        x: lineX,
+        y: baseline,
         size,
         font,
-        color: rgb(r, g, b),
-      });
-    }
-    return;
-  }
-
-  if (!font) return;
-  const size = Math.max(2, overlay.fontSize);
-  const lines = overlayLines(overlay.text).map((l) => l || " ");
-  const lineHeight = size * (lines.length > 1 ? 1.25 : 1.05);
-  const pad = 0;
-  const measuredW = Math.max(
-    8,
-    ...lines.map((line) => font.widthOfTextAtSize(line, size) + 1),
-  );
-  const drawW = Math.max(boxW, measuredW + pad * 2);
-  const drawH = Math.max(boxH, lines.length * lineHeight + pad * 2);
-  const textX = originX;
-  const textTop = topY;
-  const borderW = overlay.borderWidth ?? 0;
-
-  if (overlay.backgroundColor || borderW > 0) {
-    const bg = overlay.backgroundColor ? hexToRgb01(overlay.backgroundColor) : null;
-    const bc = borderW > 0 ? hexToRgb01(overlay.borderColor || "#102033") : null;
-    page.drawRectangle({
-      x: textX,
-      y: textTop - drawH,
-      width: drawW,
-      height: drawH,
-      ...(bg ? { color: rgb(bg.r, bg.g, bg.b) } : {}),
-      ...(bc
-        ? { borderColor: rgb(bc.r, bc.g, bc.b), borderWidth: borderW }
-        : {}),
-    });
-  }
-
-  const { r, g, b } = hexToRgb01(overlay.color);
-  const color = rgb(r, g, b);
-  const align = resolveOverlayTextAlign(overlay);
-  const innerW = Math.max(0, drawW - pad * 2);
-  lines.forEach((line, i) => {
-    const baseline = textTop - pad - size - i * lineHeight;
-    if (baseline < textTop - drawH) return;
-    const lineW = font.widthOfTextAtSize(line || " ", size);
-    const lineX = alignedLineX(align, textX, pad, innerW, lineW);
-    page.drawText(line, {
-      x: lineX,
-      y: baseline,
-      size,
-      font,
-      color,
-    });
-    if (overlay.underline) {
-      page.drawLine({
-        start: { x: lineX, y: baseline - 1 },
-        end: { x: lineX + lineW, y: baseline - 1 },
-        thickness: Math.max(0.6, size * 0.05),
         color,
       });
-    }
-  });
+      if (overlay.underline) {
+        page.drawLine({
+          start: { x: lineX, y: baseline - 1 },
+          end: { x: lineX + lineW, y: baseline - 1 },
+          thickness: Math.max(0.6, size * 0.05),
+          color,
+        });
+      }
+    });
   } finally {
     if (rotation !== 0) {
       page.pushOperators(popGraphicsState());
@@ -540,7 +560,7 @@ export async function applyTextOverlaysToPdf(
   file: File,
   overlays: TextOverlay[],
 ): Promise<{ file: File; stillOverLimit: boolean }> {
-  const usable = overlays.filter(overlayHasBurnContent);
+  const usable = overlays.filter(overlayHasBurnableContent);
   const bytes = new Uint8Array(await file.arrayBuffer());
   const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
   const pageCount = src.getPageCount();
@@ -549,27 +569,13 @@ export async function applyTextOverlaysToPdf(
 
   if (usable.length > 0) {
     if (!src.isEncrypted) {
-      src.registerFontkit(fontkit);
-      const fontCache = new Map<string, PDFFont>();
+      const fontCache = new Map<StandardFonts, PDFFont>();
       async function fontFor(overlay: TextOverlay) {
-        if (overlay.customFontBase64) {
-          const cacheKey = `custom:${overlay.customFontBase64.slice(0, 64)}`;
-          let font = fontCache.get(cacheKey);
-          if (!font) {
-            const raw = Uint8Array.from(atob(overlay.customFontBase64), (c) =>
-              c.charCodeAt(0),
-            );
-            font = await src.embedFont(raw, { subset: true });
-            fontCache.set(cacheKey, font);
-          }
-          return font;
-        }
         const key = pickStandardFont(overlay);
-        const cacheKey = `std:${key}`;
-        let font = fontCache.get(cacheKey);
+        let font = fontCache.get(key);
         if (!font) {
           font = await src.embedFont(key);
-          fontCache.set(cacheKey, font);
+          fontCache.set(key, font);
         }
         return font;
       }

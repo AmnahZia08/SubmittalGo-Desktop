@@ -1,43 +1,51 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import dynamic from "next/dynamic";
-import { PDFDocument } from "pdf-lib";
-import { ensurePdfWorker } from "./PdfThumb";
-import { EditIcon } from "./ActionIcons";
-import { getFile, putFile } from "../lib/fileStore";
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
+import { PagePreviewModal } from "./PagePreviewModal";
+import { PreviewErrorBoundary } from "./PreviewErrorBoundary";
+import { PreviewPageActions } from "./PreviewPageActions";
+import { PAGE_ASPECT, PreviewFrame, usePreviewPageWidth } from "./PreviewFrame";
+import { ReactPdfDocument, ReactPdfPage, ensurePdfWorker } from "./ReactPdf";
+import { VisibleOnScroll } from "./VisibleOnScroll";
+import { isPdfFile } from "../lib/companyDocuments";
+import { getFile, getFileRetry, putFile } from "../lib/fileStore";
 import {
   generateSubmittalPdf,
   type AttachmentRow,
   type ProjectDetailRow,
 } from "../lib/pdf/generateSubmittalPdf";
-import { openPdfEditTab, CUSTOM_INDEX_FILE_ID, subscribePdfEditSaved } from "../lib/pdf/pdfEditNav";
-import { isPdfFile } from "../lib/companyDocuments";
+import { getPdfPageCount } from "../lib/pdf/pdfFiles";
+import {
+  openPdfEditTab,
+  CUSTOM_INDEX_FILE_ID,
+  PREVIEW_EDIT_FILE_ID,
+  subscribePdfEditSaved,
+} from "../lib/pdf/pdfEditNav";
 
-const DEBOUNCE_MS = 450;
-/** A4 portrait ratio (height / width). */
-const PAGE_ASPECT = 297 / 210;
-const PREVIEW_EDIT_FILE_ID = "sm-live-preview-edit";
-
-const ReactPdfDocument = dynamic(
-  async () => {
-    const mod = await import("react-pdf");
-    return mod.Document;
-  },
-  { ssr: false },
-);
-
-const ReactPdfPage = dynamic(
-  async () => {
-    const mod = await import("react-pdf");
-    return mod.Page;
-  },
-  { ssr: false },
-);
+const DEBOUNCE_MS = 600;
 
 type PageEditTarget = {
   /** Opens the attachment PDF when set; otherwise edits the generated preview page. */
   attachment?: { fileId: string; name: string; page: number };
+  /** Attachment row this generated or file page belongs to. */
+  sectionId?: string;
+  /** Generated title page for an attachment (not a file page). */
+  heading?: boolean;
+};
+
+export type SubmittalLivePreviewHandle = {
+  scrollToSection: (sectionId: string) => void;
+  /** Current preview PDF when ready (includes burned-in page edits). */
+  getCurrentFile: () => File | null;
+  /** True when the preview is showing a staged full-PDF edit (not a fresh regenerate). */
+  hasStagedEdits: () => boolean;
 };
 
 type SubmittalLivePreviewProps = {
@@ -45,24 +53,60 @@ type SubmittalLivePreviewProps = {
   attachments: AttachmentRow[];
   /** Bump when attachment bytes change (e.g. after PDF edit). */
   revisionKey?: string;
+  /**
+   * Bump when the staged full-preview PDF was edited (generated pages).
+   * Loads `PREVIEW_EDIT_FILE_ID` from IndexedDB instead of regenerating.
+   */
+  previewEditTick?: number;
   /** When true, load and use the custom index PDF from IndexedDB. */
   useCustomIndex?: boolean;
+  /**
+   * Freeze page-width measurement (e.g. while the add-attachment form is open).
+   * Prevents ResizeObserver feedback when the left column reflows at some breakpoints.
+   */
+  lockPageWidth?: boolean;
+  /** Remove one source page, or hide a generated heading page. */
+  onRemovePage?: (info: {
+    fileId?: string;
+    page?: number;
+    sectionId?: string;
+    heading?: boolean;
+  }) => void;
 };
+
+function previewInputKey(
+  projectDetails: ProjectDetailRow[],
+  attachments: AttachmentRow[],
+  revisionKey: string,
+  useCustomIndex: boolean,
+) {
+  return JSON.stringify({
+    projectDetails,
+    attachments: attachments.map((row) => ({
+      id: row.id,
+      name: row.name,
+      status: row.status,
+      storedFileLastModified: row.storedFileLastModified,
+      storedFileSize: row.storedFileSize,
+      hideHeading: row.hideHeading,
+      remarks: row.remarks,
+    })),
+    revisionKey,
+    useCustomIndex,
+  });
+}
 
 async function buildPageEditTargets(
   attachments: AttachmentRow[],
   useCustomIndex: boolean,
 ): Promise<PageEditTarget[]> {
-  // Cover is always a generated page (edit via staged full preview).
   const targets: PageEditTarget[] = [{}];
 
   if (useCustomIndex) {
     const indexFile = await getFile(CUSTOM_INDEX_FILE_ID);
     if (indexFile && isPdfFile(indexFile)) {
       try {
-        const bytes = new Uint8Array(await indexFile.arrayBuffer());
-        const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-        const count = doc.getPageCount();
+        const count = await getPdfPageCount(indexFile);
         for (let page = 1; page <= count; page++) {
           targets.push({
             attachment: {
@@ -79,17 +123,16 @@ async function buildPageEditTargets(
       targets.push({});
     }
   } else {
-    // Auto-generated Document Index page.
     targets.push({});
   }
 
   for (const attachment of attachments) {
-    // Heading page for this attachment (generated).
-    targets.push({});
+    if (!attachment.hideHeading) {
+      targets.push({ sectionId: attachment.id, heading: true });
+    }
 
     if (attachment.status === "na") {
-      // Generated "Not applicable" placeholder page after the heading.
-      targets.push({});
+      targets.push({ sectionId: attachment.id });
       continue;
     }
 
@@ -98,9 +141,7 @@ async function buildPageEditTargets(
     if (!stored || !isPdfFile(stored)) continue;
 
     try {
-      const bytes = new Uint8Array(await stored.arrayBuffer());
-      const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-      const count = doc.getPageCount();
+      const count = await getPdfPageCount(stored);
       for (let page = 1; page <= count; page++) {
         targets.push({
           attachment: {
@@ -108,6 +149,7 @@ async function buildPageEditTargets(
             name: attachment.name || attachment.storedFileName || "Attachment",
             page,
           },
+          sectionId: attachment.id,
         });
       }
     } catch {
@@ -120,62 +162,87 @@ async function buildPageEditTargets(
 
 /**
  * Debounced live preview of the generated submittal PDF, rendered page-by-page.
- * Page width tracks the column so pages stay fully visible without horizontal scroll.
+ * Only pages near the viewport mount a pdf.js canvas.
  */
-export function SubmittalLivePreview({
-  projectDetails,
-  attachments,
-  revisionKey = "",
-  useCustomIndex = false,
-}: SubmittalLivePreviewProps) {
+export const SubmittalLivePreview = forwardRef<
+  SubmittalLivePreviewHandle,
+  SubmittalLivePreviewProps
+>(function SubmittalLivePreview(
+  {
+    projectDetails,
+    attachments,
+    revisionKey = "",
+    previewEditTick = 0,
+    useCustomIndex = false,
+    lockPageWidth = false,
+    onRemovePage,
+  },
+  ref,
+) {
   const [file, setFile] = useState<File | null>(null);
   const [pageCount, setPageCount] = useState(0);
   const [pageTargets, setPageTargets] = useState<PageEditTarget[]>([]);
   const [status, setStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
-  const [pageWidth, setPageWidth] = useState(320);
+  const [previewPage, setPreviewPage] = useState<number | null>(null);
   const requestIdRef = useRef(0);
   const pagesHostRef = useRef<HTMLDivElement | null>(null);
+  const pendingSectionRef = useRef<string | null>(null);
+  const widthProbeRef = useRef<HTMLDivElement | null>(null);
+  const lockPageWidthRef = useRef(lockPageWidth);
+  lockPageWidthRef.current = lockPageWidth;
   const fileRef = useRef<File | null>(null);
   fileRef.current = file;
+  const lastInputKeyRef = useRef<string>("");
+  /** True while the on-screen preview is the staged full-PDF edit (not regenerated). */
+  const stagedEditsRef = useRef(false);
+  const pageWidth = usePreviewPageWidth(widthProbeRef, {
+    lockRef: lockPageWidthRef,
+    quantize: 8,
+  });
 
   useEffect(() => {
     void ensurePdfWorker();
   }, []);
 
-  useEffect(() => {
-    const el = pagesHostRef.current;
-    if (!el) return;
-
-    const update = () => {
-      const next = Math.floor(el.clientWidth);
-      if (next > 0) setPageWidth(next);
-    };
-    update();
-
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  async function applyEditedPreview() {
+    const edited = await getFileRetry(PREVIEW_EDIT_FILE_ID);
+    if (!edited) return;
+    requestIdRef.current += 1;
+    stagedEditsRef.current = true;
+    setFile(edited);
+    setPageCount(0);
+    setStatus("ready");
+    try {
+      setPageTargets(await buildPageEditTargets(attachments, useCustomIndex));
+    } catch {
+      // Keep the edited PDF even if targets fail to rebuild.
+    }
+  }
 
   useEffect(() => {
     return subscribePdfEditSaved((msg) => {
       if (msg.fileId !== PREVIEW_EDIT_FILE_ID) return;
-      void (async () => {
-        const edited = await getFile(PREVIEW_EDIT_FILE_ID);
-        if (!edited) return;
-        // Clear pageCount until react-pdf loads the new file (avoids Invalid page request).
-        setFile(edited);
-        setPageCount(0);
-        setStatus("ready");
-      })();
+      void applyEditedPreview();
     });
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attachments, useCustomIndex]);
 
   useEffect(() => {
+    if (!previewEditTick) return;
+    void applyEditedPreview();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewEditTick]);
+
+  useEffect(() => {
+    const inputKey = previewInputKey(projectDetails, attachments, revisionKey, useCustomIndex);
+    if (inputKey === lastInputKeyRef.current && fileRef.current) return;
+
+    // Inputs changed — staged full-preview edits are no longer authoritative.
+    stagedEditsRef.current = false;
     const requestId = ++requestIdRef.current;
-    setStatus("loading");
 
     const timer = window.setTimeout(() => {
+      setStatus("loading");
       void (async () => {
         try {
           const customIndexFile = useCustomIndex
@@ -202,8 +269,7 @@ export function SubmittalLivePreview({
 
           if (requestId !== requestIdRef.current) return;
 
-          // Reset pageCount before swapping the file so Page components never
-          // request pages against a still-loading (or previous) Document.
+          lastInputKeyRef.current = inputKey;
           setFile(nextFile);
           setPageCount(0);
           setPageTargets(targets);
@@ -222,6 +288,38 @@ export function SubmittalLivePreview({
       window.clearTimeout(timer);
     };
   }, [projectDetails, attachments, revisionKey, useCustomIndex]);
+
+  const scrollToSection = useCallback((sectionId: string) => {
+    pendingSectionRef.current = sectionId;
+    const host = pagesHostRef.current;
+    if (!host) return;
+    const el = host.querySelector(`[data-preview-section="${CSS.escape(sectionId)}"]`);
+    if (!(el instanceof HTMLElement)) return;
+    const top = Math.max(
+      0,
+      el.getBoundingClientRect().top - host.getBoundingClientRect().top + host.scrollTop - 8,
+    );
+    host.scrollTop = top;
+    requestAnimationFrame(() => {
+      host.scrollTop = top;
+    });
+    pendingSectionRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!pendingSectionRef.current) return;
+    scrollToSection(pendingSectionRef.current);
+  }, [pageCount, file, scrollToSection]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      scrollToSection,
+      getCurrentFile: () => fileRef.current,
+      hasStagedEdits: () => stagedEditsRef.current,
+    }),
+    [scrollToSection],
+  );
 
   async function editPreviewPage(pageNumber: number) {
     const target = pageTargets[pageNumber - 1];
@@ -247,19 +345,21 @@ export function SubmittalLivePreview({
   }
 
   const pageHeight = Math.round(pageWidth * PAGE_ASPECT);
+  const pagePlaceholder = (
+    <div
+      className="w-full animate-pulse rounded-lg bg-[var(--sg-accent-soft)]"
+      style={{ height: pageHeight }}
+    />
+  );
 
   return (
-    <div className="relative h-full min-h-0 min-w-0">
-      <aside className="sg-panel absolute inset-0 flex flex-col overflow-hidden">
-        <div className="sg-section-title shrink-0">Live preview</div>
-        <p className="mt-1 shrink-0 text-xs text-[var(--sg-muted)]">
-          Updates as you edit project details and attachments.
-        </p>
-
-        <div
-          ref={pagesHostRef}
-          className="mt-4 min-h-0 flex-1 space-y-3 overflow-x-hidden overflow-y-auto"
-        >
+    <PreviewErrorBoundary>
+      <PreviewFrame
+        title="Live preview"
+        subtitle="Updates as you edit project details and attachments."
+        widthProbeRef={widthProbeRef}
+        pagesHostRef={pagesHostRef}
+      >
         {status === "loading" && !file ? (
           <div className="sg-empty text-xs">Preparing preview…</div>
         ) : null}
@@ -275,47 +375,55 @@ export function SubmittalLivePreview({
             key={file.lastModified}
             file={file}
             onLoadSuccess={({ numPages }) => setPageCount(numPages)}
-            loading={
-              <div
-                className="w-full animate-pulse rounded-lg bg-[var(--sg-accent-soft)]"
-                style={{ height: pageHeight }}
-              />
-            }
-            error={
-              <div className="sg-alert sg-alert-error text-xs">Preview unavailable</div>
-            }
+            loading={pagePlaceholder}
+            error={<div className="sg-alert sg-alert-error text-xs">Preview unavailable</div>}
           >
             {Array.from({ length: pageCount }, (_, i) => {
               const pageNumber = i + 1;
+              const sectionId = pageTargets[i]?.sectionId;
               return (
-                <div key={`${file.lastModified}-${pageNumber}`} className="mb-3 w-full last:mb-0">
+                <div
+                  key={`${file.lastModified}-${pageNumber}`}
+                  data-preview-section={sectionId}
+                  className="mb-3 w-full last:mb-0"
+                >
                   <div className="group relative w-full overflow-hidden rounded-[0.9rem] border border-[var(--sg-line)] bg-white shadow-sm">
-                    <div
+                    <VisibleOnScroll
+                      rootRef={pagesHostRef}
+                      placeholder={pagePlaceholder}
                       className="flex w-full items-center justify-center"
-                      style={{ minHeight: pageHeight }}
                     >
-                      <ReactPdfPage
-                        pageNumber={pageNumber}
-                        width={pageWidth}
-                        renderAnnotationLayer={false}
-                        renderTextLayer={false}
-                        loading={
-                          <div
-                            className="w-full animate-pulse rounded-lg bg-[var(--sg-accent-soft)]"
-                            style={{ height: pageHeight }}
-                          />
-                        }
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      className="sg-icon-action absolute right-4 top-4 z-10 rounded-full shadow-sm opacity-100"
-                      aria-label={`Edit page ${pageNumber}`}
-                      title="Edit"
-                      onClick={() => void editPreviewPage(pageNumber)}
-                    >
-                      <EditIcon />
-                    </button>
+                      <div
+                        className="flex w-full items-center justify-center"
+                        style={{ minHeight: pageHeight }}
+                      >
+                        <ReactPdfPage
+                          pageNumber={pageNumber}
+                          width={pageWidth}
+                          renderAnnotationLayer={false}
+                          renderTextLayer={false}
+                          loading={pagePlaceholder}
+                        />
+                      </div>
+                    </VisibleOnScroll>
+                    <PreviewPageActions
+                      pageLabel={`page ${pageNumber}`}
+                      onView={() => setPreviewPage(pageNumber)}
+                      onEdit={() => void editPreviewPage(pageNumber)}
+                      onRemove={
+                        pageTargets[i]?.attachment || pageTargets[i]?.heading
+                          ? () => {
+                              const target = pageTargets[i];
+                              onRemovePage?.({
+                                fileId: target?.attachment?.fileId,
+                                page: target?.attachment?.page,
+                                sectionId: target?.sectionId,
+                                heading: target?.heading,
+                              });
+                            }
+                          : undefined
+                      }
+                    />
                     <div className="truncate px-1 py-1 text-center text-[10px] text-[var(--sg-muted)]">
                       Page {pageNumber}
                     </div>
@@ -333,8 +441,14 @@ export function SubmittalLivePreview({
         {status === "loading" && file ? (
           <div className="text-center text-[11px] text-[var(--sg-muted)]">Updating…</div>
         ) : null}
-      </div>
-      </aside>
-    </div>
+      </PreviewFrame>
+      {file && previewPage != null ? (
+        <PagePreviewModal
+          file={file}
+          pageNumber={previewPage}
+          onClose={() => setPreviewPage(null)}
+        />
+      ) : null}
+    </PreviewErrorBoundary>
   );
-}
+});

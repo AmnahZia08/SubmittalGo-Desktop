@@ -3,7 +3,7 @@ import { ImageResponse } from "next/og";
 export const size = { width: 180, height: 180 };
 export const contentType = "image/png";
 
-/** Apple touch icon — Submittal Go brand mark. */
+/** Apple touch icon — Submittal Workspace brand mark. */
 export default function AppleIcon() {
   return new ImageResponse(
     (
@@ -15,15 +15,15 @@ export default function AppleIcon() {
           alignItems: "center",
           justifyContent: "center",
           borderRadius: 40,
-          background: "linear-gradient(145deg, #0f766e 0%, #134e4a 100%)",
-          color: "#ecfdf5",
-          fontSize: 72,
+          background: "#06373A",
+          color: "#ffffff",
+          fontSize: 64,
           fontWeight: 700,
           letterSpacing: "-0.03em",
           fontFamily: "ui-sans-serif, system-ui, sans-serif",
         }}
       >
-        SG
+        SW
       </div>
     ),
     { ...size },

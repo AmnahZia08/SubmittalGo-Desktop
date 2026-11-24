@@ -2,13 +2,22 @@
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
+import { ImageAssetLibrary } from "../components/ImageAssetLibrary";
+import { PdfThumb, ensurePdfWorker } from "../components/PdfThumb";
+import { AuthChecking, useRequireSession } from "../lib/auth/useRequireSession";
+import { getFile, putFile } from "../lib/fileStore";
+import {
+  measurePngBase64,
+  type ImageAsset,
+} from "../lib/imageAssets";
 import {
   applyTextOverlaysToPdf,
   fitOverlayBoxToText,
   isImageOverlay,
-  overlayFontCss,
-  overlayHasBurnContent,
+  normalizeOverlayRotation,
   OVERLAY_FONTS,
+  overlayFontCss,
+  overlayHasBurnableContent,
   resolveOverlayFontId,
   resolveOverlayKind,
   resolveOverlayRotation,
@@ -25,29 +34,7 @@ import {
   type PdfTextHit,
 } from "../lib/pdf/pdfTextHits";
 import { notifyPdfEditSaved } from "../lib/pdf/pdfEditNav";
-import {
-  base64ToFile,
-  fileToBase64,
-  getDesktopApi,
-  isDesktopApp,
-} from "../lib/desktop/bridge";
-import {
-  measurePngBase64,
-  type ImageAsset,
-} from "../lib/imageAssets";
-import { ImageAssetLibrary } from "../components/ImageAssetLibrary";
-import { BrandMark } from "../components/Brand";
-import { PdfThumb, ensurePdfWorker } from "../components/PdfThumb";
-import { getFile, putFile } from "../lib/fileStore";
-function PageLoading() {
-  return (
-    <div className="sg-page">
-      <div className="sg-shell flex flex-1 items-center justify-center">
-        <div className="sg-checking text-sm text-[var(--sg-muted)]">Loading…</div>
-      </div>
-    </div>
-  );
-}
+
 const PREVIEW_WIDTH = 520;
 const FONT_SIZES = [10, 12, 14, 16, 18, 24, 32];
 const COLORS = ["#102033", "#0f766e", "#b42318", "#1d4ed8", "#ffffff"];
@@ -132,10 +119,6 @@ function pointerAngleDeg(cx: number, cy: number, x: number, y: number): number {
   return (Math.atan2(y - cy, x - cx) * 180) / Math.PI;
 }
 
-function normalizeDegrees(value: number): number {
-  return ((value % 360) + 360) % 360;
-}
-
 function cloneOverlays(list: TextOverlay[]): TextOverlay[] {
   return list.map((o) => ({ ...o }));
 }
@@ -147,7 +130,6 @@ function overlayContentEqual(a: TextOverlay, b: TextOverlay): boolean {
     a.text === b.text &&
     a.dateText === b.dateText &&
     a.imageBase64 === b.imageBase64 &&
-    a.imageMime === b.imageMime &&
     a.fontSize === b.fontSize &&
     resolveOverlayFontId(a) === resolveOverlayFontId(b) &&
     a.color === b.color &&
@@ -167,7 +149,8 @@ function overlayGeometryEqual(a: TextOverlay, b: TextOverlay): boolean {
     a.y === b.y &&
     a.boxW === b.boxW &&
     a.boxH === b.boxH &&
-    resolveOverlayRotation(a) === resolveOverlayRotation(b)
+    normalizeOverlayRotation(a.rotation ?? 0) ===
+      normalizeOverlayRotation(b.rotation ?? 0)
   );
 }
 
@@ -215,7 +198,6 @@ async function newImageOverlay(
   const size = await measurePngBase64(asset.dataBase64);
   const targetW = kind === "stamp" ? 0.18 : 0.28;
   const aspect = size.height / Math.max(1, size.width);
-  // Convert pixel aspect into normalized page fractions.
   let boxW = targetW;
   let boxH = boxW * aspect * (pageWidth / Math.max(1, pageHeight));
   if (boxH > 0.22) {
@@ -250,12 +232,13 @@ async function newImageOverlay(
     imageBase64: asset.dataBase64,
     imageMime: "image/png",
     dateText: kind === "signature" ? dateText : undefined,
+    rotation: 0,
   };
 }
 
 export default function PdfEditPage() {
   return (
-    <Suspense fallback={<PageLoading />}>
+    <Suspense fallback={<AuthChecking />}>
       <PdfEditInner />
     </Suspense>
   );
@@ -267,6 +250,7 @@ export default function PdfEditPage() {
  * Does not rewrite embedded PDF text operators.
  */
 function PdfEditInner() {
+  const { session, checking } = useRequireSession();
   const router = useRouter();
   const searchParams = useSearchParams();
 
@@ -288,8 +272,6 @@ function PdfEditInner() {
   const [textHits, setTextHits] = useState<PdfTextHit[]>([]);
   const [hoverHit, setHoverHit] = useState<PdfTextHit | null>(null);
   const [pageSize, setPageSize] = useState({ width: 612, height: 792 });
-  const [systemFonts, setSystemFonts] = useState<string[]>([]);
-  const [desktopMode] = useState(() => isDesktopApp());
   const stageRef = useRef<HTMLDivElement | null>(null);
   const overlaysRef = useRef(overlays);
   overlaysRef.current = overlays;
@@ -297,20 +279,6 @@ function PdfEditInner() {
   useEffect(() => {
     void ensurePdfWorker();
   }, []);
-
-  useEffect(() => {
-    if (!desktopMode) return;
-    const api = getDesktopApi();
-    if (!api) return;
-    let cancelled = false;
-    void (async () => {
-      const res = await api.listSystemFonts();
-      if (!cancelled && res.ok) setSystemFonts(res.fonts.slice(0, 400));
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [desktopMode]);
 
   useEffect(() => {
     if (!fileId) {
@@ -494,7 +462,6 @@ function PdfEditInner() {
     const draft = draftBaselineRef.current;
     if (!draft || draft.id === exceptId) return;
     draftBaselineRef.current = null;
-    if (isImageOverlay(draft)) return;
     const current = overlaysRef.current.find((o) => o.id === draft.id);
     if (!current || !overlayDraftUnchanged(current, draft)) return;
     setOverlays((prev) => prev.filter((o) => o.id !== draft.id));
@@ -525,9 +492,7 @@ function PdfEditInner() {
       pageSize.height,
       "",
     );
-    pushHistory();
-    setOverlays((prev) => [...prev, overlay]);
-    // Don't mark as draft — images are intentional even before move/resize.
+    setOverlaysTracked((prev) => [...prev, overlay]);
     selectOverlay(overlay.id);
   }
 
@@ -589,9 +554,6 @@ function PdfEditInner() {
     if (resolveTextHitAt(pt.x, pt.y)) return;
 
     const overlay = newOverlay(page, pt.x, pt.y);
-    const fitted = fitOverlayBoxToText(overlay, pageSize.width, pageSize.height);
-    overlay.boxW = fitted.boxW;
-    overlay.boxH = Math.max(overlay.boxH, fitted.boxH);
     setOverlays((prev) => [...prev, overlay]);
     selectOverlay(overlay.id, overlay);
   }
@@ -699,7 +661,7 @@ function PdfEditInner() {
 
     if (drag.type === "rotate") {
       const angle = pointerAngleDeg(drag.centerX, drag.centerY, x, y);
-      const next = normalizeDegrees(
+      const next = normalizeOverlayRotation(
         drag.startRotation + (angle - drag.startPointerAngle),
       );
       setOverlays((prev) =>
@@ -761,8 +723,8 @@ function PdfEditInner() {
         setSelectedId(null);
       }
     }
-    // Drop empty text overlays; keep signatures/stamps.
-    toSave = toSave.filter(overlayHasBurnContent);
+    // Also drop any empty-text overlays that would burn as blank covers.
+    toSave = toSave.filter(overlayHasBurnableContent);
     setSaving(true);
     try {
       const { file: edited, stillOverLimit } = await applyTextOverlaysToPdf(
@@ -771,18 +733,6 @@ function PdfEditInner() {
       );
       await putFile(fileId, edited);
       notifyPdfEditSaved(fileId, nodeId || undefined);
-
-      const desktop = getDesktopApi();
-      if (desktop) {
-        const dataBase64 = await fileToBase64(edited);
-        const saved = await desktop.savePdf({
-          dataBase64,
-          defaultName: name.endsWith(".pdf") ? name : `${name || "document"}.pdf`,
-        });
-        if (saved.ok && saved.path) {
-          void desktop.showItemInFolder(saved.path);
-        }
-      }
 
       if (stillOverLimit) {
         const mb = (edited.size / (1024 * 1024)).toFixed(1);
@@ -812,63 +762,45 @@ function PdfEditInner() {
     }
   }
 
-  async function openDesktopPdf() {
-    const desktop = getDesktopApi();
-    if (!desktop || !fileId) return;
-    const res = await desktop.openPdf();
-    if (!res.ok || res.files.length === 0) return;
-    const first = res.files[0]!;
-    const opened = base64ToFile(first.dataBase64, first.name);
-    await putFile(fileId, opened);
-    setFile(opened);
-    setOverlays([]);
-    setHistory([]);
-    setSelectedId(null);
-    setPage(1);
-  }
-
   function cancel() {
     router.push(returnTo);
   }
 
+  if (checking || !session) return <AuthChecking />;
+
   return (
     <div className="sg-page !overflow-y-auto">
+      <header className="sg-app-header">
+        <div className="sg-app-header-inner gap-3">
+          <button type="button" onClick={cancel} className="sg-btn sg-btn-ghost">
+            Back
+          </button>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[15px] font-semibold">{name || "Edit document"}</div>
+            <p className="truncate text-xs text-[var(--sg-muted)]">
+              Click a line to edit it, or place a signature or stamp from the library.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={saving || !file}
+            onClick={() => void save()}
+            className="sg-btn sg-btn-primary"
+          >
+            {saving ? "Saving…" : "Save"}
+          </button>
+        </div>
+      </header>
       <div className="sg-shell sg-shell-xl">
         <div className="sg-panel">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
             <div>
-              <BrandMark href={returnTo} />
-              <h1 className="sg-title mt-5">
-                Edit document{desktopMode ? " (Desktop)" : ""}
-              </h1>
+              <h1 className="sg-title">Edit document</h1>
               <p className="sg-subtitle">
-                {desktopMode
-                  ? "Desktop editing: use system fonts, native Open/Save dialogs, and richer overlay text tools. Click PDF text to cover-and-edit, or Add textbox for a new box."
-                  : "Click a line or paragraph to cover and edit it, or use Add textbox for a new box. Leave an overlay unchanged to keep the original PDF text. Match the background to the page to hide what is underneath."}
+                Click a line or paragraph to cover and edit it, or add a textbox. Place a signature
+                or stamp from the sidebar library. Leave a text overlay unchanged to keep the
+                original PDF text.
               </p>
-              <p className="mt-2 text-sm font-semibold text-[var(--sg-ink)]">{name}</p>
-            </div>
-            <div className="flex shrink-0 flex-row items-center gap-2">
-              {desktopMode ? (
-                <button
-                  type="button"
-                  onClick={() => void openDesktopPdf()}
-                  className="sg-btn sg-btn-secondary h-10"
-                >
-                  Open PDF…
-                </button>
-              ) : null}
-              <button type="button" onClick={cancel} className="sg-btn sg-btn-secondary h-10">
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={saving || !file}
-                onClick={() => void save()}
-                className="sg-btn sg-btn-primary h-10"
-              >
-                {saving ? "Saving…" : desktopMode ? "Save to disk…" : "Save"}
-              </button>
             </div>
           </div>
 
@@ -957,6 +889,7 @@ function PdfEditInner() {
                   ) : null}
 
                   {pageOverlays.map((overlay) => {
+                    const isImage = isImageOverlay(overlay);
                     const previewFont = Math.max(
                       2,
                       (overlay.fontSize * PREVIEW_WIDTH) / pageSize.width,
@@ -964,12 +897,11 @@ function PdfEditInner() {
                     const borderW = overlay.borderWidth ?? 0;
                     const isSelected = selectedId === overlay.id;
                     const multiLine = overlay.text.includes("\n");
-                    const image = isImageOverlay(overlay);
+                    const rotation = normalizeOverlayRotation(overlay.rotation ?? 0);
                     const dateLabel =
                       resolveOverlayKind(overlay) === "signature"
                         ? overlay.dateText?.trim() || ""
                         : "";
-                    const rotation = resolveOverlayRotation(overlay);
                     return (
                       <div
                         key={overlay.id}
@@ -989,7 +921,9 @@ function PdfEditInner() {
                           height: `${overlay.boxH * 100}%`,
                           color: overlay.color,
                           fontSize: previewFont,
-                          fontFamily: image ? "Helvetica, Arial, sans-serif" : overlayFontCss(overlay),
+                          fontFamily: isImage
+                            ? "Helvetica, Arial, sans-serif"
+                            : overlayFontCss(overlay),
                           fontWeight: overlay.bold ? 700 : 400,
                           fontStyle: overlay.italic ? "italic" : "normal",
                           textDecoration: overlay.underline ? "underline" : "none",
@@ -1002,8 +936,8 @@ function PdfEditInner() {
                           background: overlay.backgroundColor
                             ? overlay.backgroundColor
                             : "transparent",
-                          borderStyle: borderW > 0 ? "solid" : "none",
-                          borderWidth: borderW > 0 ? Math.max(1, borderW) : 0,
+                          borderStyle: !isImage && borderW > 0 ? "solid" : "none",
+                          borderWidth: !isImage && borderW > 0 ? Math.max(1, borderW) : 0,
                           borderColor: overlay.borderColor || "#102033",
                           boxSizing: "border-box",
                           borderRadius: 0,
@@ -1011,17 +945,15 @@ function PdfEditInner() {
                           transformOrigin: "center center",
                         }}
                       >
-                        {image && overlay.imageBase64 ? (
-                          <div className="flex h-full w-full flex-col">
+                        {isImage && overlay.imageBase64 ? (
+                          <div className="pointer-events-none flex h-full w-full flex-col">
                             {/* eslint-disable-next-line @next/next/no-img-element */}
                             <img
                               src={`data:${overlay.imageMime ?? "image/png"};base64,${overlay.imageBase64}`}
                               alt=""
                               draggable={false}
                               className="min-h-0 w-full flex-1 object-contain object-top"
-                              style={{
-                                maxHeight: dateLabel ? "78%" : "100%",
-                              }}
+                              style={{ maxHeight: dateLabel ? "78%" : "100%" }}
                             />
                             {dateLabel ? (
                               <div
@@ -1038,7 +970,7 @@ function PdfEditInner() {
 
                         <button
                           type="button"
-                          aria-label="Delete overlay"
+                          aria-label="Delete"
                           title="Delete"
                           className={`absolute -left-2.5 -top-2.5 z-30 flex h-4 w-4 items-center justify-center rounded-full bg-[#dc2626] text-[10px] font-bold leading-none text-white shadow-sm ${
                             isSelected
@@ -1173,13 +1105,6 @@ function PdfEditInner() {
                         </div>
                       </div>
                     ) : null}
-                    <button
-                      type="button"
-                      className="sg-btn sg-btn-secondary h-9 w-full text-xs"
-                      onClick={() => deleteOverlay(selected.id)}
-                    >
-                      Remove from page
-                    </button>
                   </>
                 ) : (
                   <>
@@ -1260,80 +1185,19 @@ function PdfEditInner() {
                       <select
                         id="overlay-font"
                         className="sg-input mt-1"
-                        value={
-                          selected.customFontCss
-                            ? `sys:${selected.customFontCss}`
-                            : resolveOverlayFontId(selected)
-                        }
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          if (v.startsWith("sys:")) {
-                            const family = v.slice(4);
-                            updateSelected({
-                              fontFamily: "custom",
-                              customFontCss: family,
-                            });
-                            return;
-                          }
+                        value={resolveOverlayFontId(selected)}
+                        onChange={(e) =>
                           updateSelected({
-                            fontFamily: v as OverlayFontId,
-                            customFontCss: undefined,
-                            customFontBase64: undefined,
-                          });
-                        }}
+                            fontFamily: e.target.value as OverlayFontId,
+                          })
+                        }
                       >
-                        <optgroup label="PDF standard">
-                          {OVERLAY_FONTS.map((font) => (
-                            <option key={font.id} value={font.id}>
-                              {font.label}
-                            </option>
-                          ))}
-                        </optgroup>
-                        {desktopMode && systemFonts.length > 0 ? (
-                          <optgroup label="System fonts (preview)">
-                            {systemFonts.map((font) => (
-                              <option key={font} value={`sys:${font}`}>
-                                {font}
-                              </option>
-                            ))}
-                          </optgroup>
-                        ) : null}
+                        {OVERLAY_FONTS.map((font) => (
+                          <option key={font.id} value={font.id}>
+                            {font.label}
+                          </option>
+                        ))}
                       </select>
-                      {desktopMode ? (
-                        <button
-                          type="button"
-                          className="sg-btn sg-btn-secondary mt-2 h-9 w-full text-xs"
-                          onClick={() => {
-                            void (async () => {
-                              const api = getDesktopApi();
-                              if (!api) return;
-                              const res = await api.openFont();
-                              if (!res.ok || !res.dataBase64 || !res.name) return;
-                              const family = `sg-embed-${res.name.replace(/\W+/g, "")}`;
-                              // Register for live preview.
-                              const existing = document.getElementById(`font-${family}`);
-                              if (!existing) {
-                                const style = document.createElement("style");
-                                style.id = `font-${family}`;
-                                style.textContent = `@font-face{font-family:'${family}';src:url(data:font/ttf;base64,${res.dataBase64}) format('truetype');}`;
-                                document.head.appendChild(style);
-                              }
-                              updateSelected({
-                                fontFamily: "custom",
-                                customFontBase64: res.dataBase64,
-                                customFontCss: `'${family}', sans-serif`,
-                              });
-                            })();
-                          }}
-                        >
-                          Embed font file… (TTF/OTF)
-                        </button>
-                      ) : null}
-                      {desktopMode && selected.customFontBase64 ? (
-                        <p className="mt-1 text-xs text-[var(--sg-muted)]">
-                          Custom font will be embedded into the saved PDF.
-                        </p>
-                      ) : null}
                     </div>
                     <div>
                       <label className="sg-label">Style</label>
@@ -1518,13 +1382,6 @@ function PdfEditInner() {
                         />
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className="sg-btn sg-btn-secondary h-10 w-full"
-                      onClick={() => deleteOverlay(selected.id)}
-                    >
-                      Delete text
-                    </button>
                   </>
                 )}
 

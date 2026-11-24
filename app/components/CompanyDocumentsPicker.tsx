@@ -23,17 +23,18 @@ export function CompanyDocumentsPicker({
   selectedIds,
   onSelectionChange,
   disabled = false,
-  hint = "Add PDFs once — they stay on this device across updates. Select one or more to use.",
+  hint = "Add PDFs once — they stay on this device. Larger files are compressed automatically. Select one or more to use.",
 }: Props) {
   const inputId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [docs, setDocs] = useState<CompanyDocument[]>([]);
+  const [query, setQuery] = useState("");
   const [isLoadingList, setIsLoadingList] = useState(true);
-  const [isBusy, setIsBusy] = useState(false);
+  const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    setIsLoadingList(true);
+  const refresh = useCallback(async (opts?: { quiet?: boolean }) => {
+    if (!opts?.quiet) setIsLoadingList(true);
     setError(null);
     try {
       setDocs(await listCompanyDocuments());
@@ -41,7 +42,7 @@ export function CompanyDocumentsPicker({
       setDocs([]);
       setError("Could not load company documents.");
     } finally {
-      setIsLoadingList(false);
+      if (!opts?.quiet) setIsLoadingList(false);
     }
   }, []);
 
@@ -54,7 +55,7 @@ export function CompanyDocumentsPicker({
       onSelectionChange([], []);
       return;
     }
-    setIsBusy(true);
+    setBusyMessage("Loading selected documents…");
     setError(null);
     try {
       const files = await loadCompanyDocuments(ids);
@@ -63,49 +64,55 @@ export function CompanyDocumentsPicker({
       setError("Could not load the selected documents.");
       onSelectionChange([], []);
     } finally {
-      setIsBusy(false);
+      setBusyMessage(null);
     }
   }
 
   async function handleAdd(fileList: FileList | null) {
     if (!fileList || fileList.length === 0) return;
-    const files = Array.from(fileList).filter(
-      (f) => f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf"),
-    );
+    const files = Array.from(fileList);
     if (fileInputRef.current) fileInputRef.current.value = "";
-    if (files.length === 0) {
-      setError("Only PDF files can be added.");
-      return;
-    }
 
-    setIsBusy(true);
+    setBusyMessage("Uploading PDFs. Large files are being compressed — please wait.");
     setError(null);
+    // Let React paint the status before compression starts.
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
     try {
-      await addCompanyDocuments(files);
-      await refresh();
-    } catch {
-      setError("Could not add documents.");
+      const { skippedMessage } = await addCompanyDocuments(files);
+      await refresh({ quiet: true });
+      if (skippedMessage) setError(skippedMessage);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not add documents.");
     } finally {
-      setIsBusy(false);
+      setBusyMessage(null);
     }
   }
 
   async function handleRemove(id: string) {
-    setIsBusy(true);
+    setBusyMessage("Updating library…");
     setError(null);
     try {
       await removeCompanyDocument(id);
       const nextIds = selectedIds.filter((x) => x !== id);
-      await refresh();
+      await refresh({ quiet: true });
       await applySelection(nextIds);
     } catch {
       setError("Could not remove document.");
     } finally {
-      setIsBusy(false);
+      setBusyMessage(null);
     }
   }
 
-  const busy = disabled || isBusy;
+  const busy = disabled || busyMessage !== null;
+  const q = query.trim().toLowerCase();
+  const visibleDocs = q
+    ? docs.filter(
+        (doc) =>
+          doc.label.toLowerCase().includes(q) || doc.fileName.toLowerCase().includes(q),
+      )
+    : docs;
 
   return (
     <div>
@@ -138,6 +145,16 @@ export function CompanyDocumentsPicker({
         </div>
       </div>
 
+      <input
+        type="search"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="Search documents"
+        aria-label="Search company documents"
+        disabled={busy}
+        className="sg-input mt-2 h-9"
+      />
+
       <div
         role="group"
         aria-labelledby={`${inputId}-label`}
@@ -150,11 +167,13 @@ export function CompanyDocumentsPicker({
             <p className="text-xs text-[var(--sg-muted)]">No company documents yet.</p>
             <p className="text-xs text-[var(--sg-muted)]">
               Use <span className="font-semibold text-[var(--sg-ink)]">Add PDFs</span> to import
-              one or more files.
+              one or more PDF files. Larger files are compressed automatically.
             </p>
           </div>
+        ) : visibleDocs.length === 0 ? (
+          <p className="px-1 py-1.5 text-xs text-[var(--sg-muted)]">No documents match.</p>
         ) : (
-          docs.map((doc) => {
+          visibleDocs.map((doc) => {
             const checked = selectedIds.includes(doc.id);
             return (
               <div
@@ -195,9 +214,7 @@ export function CompanyDocumentsPicker({
       </div>
 
       {error ? <p className="mt-2 text-xs text-[var(--sg-danger,#b42318)]">{error}</p> : null}
-      {isBusy && !isLoadingList ? (
-        <p className="mt-2 text-xs text-[var(--sg-muted)]">Updating library…</p>
-      ) : null}
+      {busyMessage ? <p className="mt-2 text-xs text-[var(--sg-muted)]">{busyMessage}</p> : null}
     </div>
   );
 }

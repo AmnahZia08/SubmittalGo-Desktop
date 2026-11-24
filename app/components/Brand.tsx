@@ -1,13 +1,13 @@
 /**
- * Submittal Go brand mark used across app shells.
+ * Submittal Workspace brand mark used across auth and app shells.
  */
 import Link from "next/link";
 
 export function BrandMark({ href }: { href?: string | null }) {
   const inner = (
     <>
-      <span aria-hidden>SG</span>
-      Submittal Go
+      <span aria-hidden>SW</span>
+      Submittal Workspace
     </>
   );
 

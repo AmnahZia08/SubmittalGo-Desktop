@@ -1,7 +1,6 @@
 "use client";
 
 import { Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
-import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { deleteFile, getFile, putFile } from "../lib/fileStore";
 import {
@@ -9,30 +8,27 @@ import {
   type AttachmentRow,
   type ProjectDetailRow,
 } from "../lib/pdf/generateSubmittalPdf";
-import { mergePdfFiles } from "../lib/pdf/appendPdfPages";
 import { compressPdfUnderMaxBytes } from "../lib/pdf/compressPdf";
+import { persistCustomSubmittalFromFile } from "../lib/customSubmittalStore";
+import { asPdfFile, mergeSelectedFiles, removePdfPages } from "../lib/pdf/pdfFiles";
 import {
   openPdfEditTab,
   CUSTOM_INDEX_FILE_ID,
+  PREVIEW_EDIT_FILE_ID,
   subscribePdfEditSaved,
 } from "../lib/pdf/pdfEditNav";
-import { BrandMark } from "../components/Brand";
-import { AttachmentThumb } from "../components/AttachmentThumb";
+import { AppHeader } from "../components/AppHeader";
+import { AttachmentList } from "../components/AttachmentList";
 import { PdfThumb } from "../components/PdfThumb";
-import { EditIcon, TrashIcon } from "../components/ActionIcons";
-import { SubmittalLivePreview } from "../components/SubmittalLivePreview";
+import { RowInsertRule } from "../components/RowInsertRule";
+import { TrashIcon } from "../components/ActionIcons";
 import { CompanyDocumentsPicker } from "../components/CompanyDocumentsPicker";
+import {
+  SubmittalLivePreview,
+  type SubmittalLivePreviewHandle,
+} from "../components/SubmittalLivePreview";
+import { AuthChecking, useRequireSession } from "../lib/auth/useRequireSession";
 import { isPdfFile } from "../lib/companyDocuments";
-
-function PageLoading() {
-  return (
-    <div className="sg-page">
-      <div className="sg-shell flex flex-1 items-center justify-center">
-        <div className="sg-checking text-sm text-[var(--sg-muted)]">Loading…</div>
-      </div>
-    </div>
-  );
-}
 
 const ATTACHMENTS_STORAGE_KEY = "sm_attachments_v1";
 const PROJECT_DETAILS_STORAGE_KEY = "sm_project_details_v1";
@@ -50,15 +46,6 @@ function newDetailRow(): ProjectDetailRowState {
   return { id: crypto.randomUUID(), label: "", value: "" };
 }
 
-/** Normalize to application/pdf so IndexedDB-restored files (empty type) still merge. */
-function asPdfFile(file: File): File {
-  if (file.type === "application/pdf") return file;
-  return new File([file], file.name, {
-    type: "application/pdf",
-    lastModified: file.lastModified || Date.now(),
-  });
-}
-
 function parseAttachments(raw: string | null): AttachmentRow[] {
   if (!raw) return [];
   try {
@@ -69,7 +56,9 @@ function parseAttachments(raw: string | null): AttachmentRow[] {
       if (!row || typeof row !== "object") return [];
       const r = row as Record<string, unknown>;
       const id =
-        typeof r.id === "string" && r.id.trim().length > 0 ? r.id : crypto.randomUUID();
+        typeof r.id === "string" && r.id.trim().length > 0
+          ? r.id
+          : crypto.randomUUID();
       const name = typeof r.name === "string" ? r.name : "";
       const status: AttachmentRow["status"] = r.status === "na" ? "na" : "attached";
 
@@ -93,6 +82,8 @@ function parseAttachments(raw: string | null): AttachmentRow[] {
           storedFileType,
           storedFileSize,
           storedFileLastModified,
+          hideHeading: r.hideHeading === true,
+          remarks: typeof r.remarks === "string" ? r.remarks : undefined,
         } satisfies AttachmentRow,
       ];
     });
@@ -111,7 +102,9 @@ function parseProjectDetails(raw: string | null): ProjectDetailRowState[] {
       if (!row || typeof row !== "object") return [];
       const r = row as Record<string, unknown>;
       const id =
-        typeof r.id === "string" && r.id.trim().length > 0 ? r.id : crypto.randomUUID();
+        typeof r.id === "string" && r.id.trim().length > 0
+          ? r.id
+          : crypto.randomUUID();
       const label = typeof r.label === "string" ? r.label : "";
       const value = typeof r.value === "string" ? r.value : "";
       return [{ id, label, value } satisfies ProjectDetailRowState];
@@ -123,84 +116,73 @@ function parseProjectDetails(raw: string | null): ProjectDetailRowState[] {
   }
 }
 
-async function mergeSelectedFiles(files: FileList | File[]): Promise<File | null> {
-  const pdfs = Array.from(files).filter(isPdfFile).map(asPdfFile);
-  if (pdfs.length === 0) return null;
-  if (pdfs.length === 1) return pdfs[0] ?? null;
-
-  const mergedBytes = await mergePdfFiles(pdfs);
-  const mergedBuf = mergedBytes.buffer.slice(
-    mergedBytes.byteOffset,
-    mergedBytes.byteOffset + mergedBytes.byteLength,
-  ) as ArrayBuffer;
-  const baseName = pdfs[0]?.name?.replace(/\.pdf$/i, "") || "merged";
-  const mergedName = `${baseName}-merged-${pdfs.length}.pdf`;
-  return new File([mergedBuf], mergedName, {
-    type: "application/pdf",
-    lastModified: Date.now(),
-  });
+function parseCustomIndexMeta(raw: string | null): CustomIndexMeta | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const r = parsed as Record<string, unknown>;
+    if (typeof r.name !== "string" || typeof r.size !== "number") return null;
+    return {
+      name: r.name,
+      size: r.size,
+      lastModified: typeof r.lastModified === "number" ? r.lastModified : 0,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export default function SubmittalMakerPage() {
   return (
-    <Suspense fallback={<PageLoading />}>
+    <Suspense fallback={<AuthChecking />}>
       <SubmittalMakerInner />
     </Suspense>
   );
 }
 
 function SubmittalMakerInner() {
+  const { session, checking } = useRequireSession();
   const searchParams = useSearchParams();
   const router = useRouter();
-  const [hydrated, setHydrated] = useState(false);
   const [thumbRevisions, setThumbRevisions] = useState<Record<string, number>>({});
+  const [hydrated, setHydrated] = useState(false);
 
+  // Defaults only — localStorage is loaded after mount to avoid SSR hydration mismatches.
   const [attachments, setAttachments] = useState<AttachmentRow[]>([]);
   const [isAddingAttachment, setIsAddingAttachment] = useState(false);
   const [addingAfterId, setAddingAfterId] = useState<string | null>(null);
   const [newAttachmentName, setNewAttachmentName] = useState("");
+  const [newAttachmentRemarks, setNewAttachmentRemarks] = useState("");
   const [newAttachmentAttached, setNewAttachmentAttached] = useState(true);
   const [newAttachmentFile, setNewAttachmentFile] = useState<File | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [isOpeningCustom, setIsOpeningCustom] = useState(false);
   const [customIndexMeta, setCustomIndexMeta] = useState<CustomIndexMeta | null>(null);
   const [customIndexFile, setCustomIndexFile] = useState<File | null>(null);
   const customIndexInputId = useId();
-
-  const [projectDetails, setProjectDetails] = useState<ProjectDetailRowState[]>([]);
+  const [previewEditTick, setPreviewEditTick] = useState(0);
+  const previewRef = useRef<SubmittalLivePreviewHandle>(null);
+  const [projectDetails, setProjectDetails] = useState<ProjectDetailRowState[]>([
+    newDetailRow(),
+  ]);
 
   useEffect(() => {
     setAttachments(parseAttachments(localStorage.getItem(ATTACHMENTS_STORAGE_KEY)));
     setProjectDetails(parseProjectDetails(localStorage.getItem(PROJECT_DETAILS_STORAGE_KEY)));
-    try {
-      const raw = localStorage.getItem(CUSTOM_INDEX_STORAGE_KEY);
-      if (raw) {
-        const parsed: unknown = JSON.parse(raw);
-        if (parsed && typeof parsed === "object") {
-          const r = parsed as Record<string, unknown>;
-          if (typeof r.name === "string" && typeof r.size === "number") {
-            setCustomIndexMeta({
-              name: r.name,
-              size: r.size,
-              lastModified: typeof r.lastModified === "number" ? r.lastModified : 0,
-            });
-          }
-        }
-      }
-    } catch {
-      // ignore corrupt prefs
-    }
+    setCustomIndexMeta(parseCustomIndexMeta(localStorage.getItem(CUSTOM_INDEX_STORAGE_KEY)));
     setHydrated(true);
   }, []);
 
   useEffect(() => {
     if (!hydrated) return;
     localStorage.setItem(ATTACHMENTS_STORAGE_KEY, JSON.stringify(attachments));
-  }, [attachments, hydrated]);
+  }, [hydrated, attachments]);
 
   useEffect(() => {
     if (!hydrated) return;
     localStorage.setItem(PROJECT_DETAILS_STORAGE_KEY, JSON.stringify(projectDetails));
-  }, [projectDetails, hydrated]);
+  }, [hydrated, projectDetails]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -209,11 +191,11 @@ function SubmittalMakerInner() {
     } else {
       localStorage.removeItem(CUSTOM_INDEX_STORAGE_KEY);
     }
-  }, [customIndexMeta, hydrated]);
+  }, [hydrated, customIndexMeta]);
 
-  // Restore custom index PDF from IndexedDB when metadata says one was attached.
+  // Restore custom index PDF from IndexedDB when metadata says one was attached,
+  // and refresh after PDF edits (thumb revision bumps).
   useEffect(() => {
-    if (!hydrated) return;
     let cancelled = false;
     void (async () => {
       if (!customIndexMeta) {
@@ -227,20 +209,13 @@ function SubmittalMakerInner() {
         setCustomIndexFile(null);
         return;
       }
-      setCustomIndexFile(
-        stored.type === "application/pdf"
-          ? stored
-          : new File([stored], stored.name || customIndexMeta.name || "index.pdf", {
-              type: "application/pdf",
-              lastModified: stored.lastModified || customIndexMeta.lastModified || Date.now(),
-            }),
-      );
+      setCustomIndexFile(asPdfFile(stored));
     })();
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    hydrated,
     customIndexMeta?.name,
     customIndexMeta?.size,
     customIndexMeta?.lastModified,
@@ -248,6 +223,9 @@ function SubmittalMakerInner() {
   ]);
 
   function bumpThumbRevision(fileId: string) {
+    // Preview-page edits are stored as the staged full PDF; regenerating would wipe them.
+    // SubmittalLivePreview loads that file via subscribePdfEditSaved / previewEditTick.
+    if (fileId === PREVIEW_EDIT_FILE_ID) return;
     setThumbRevisions((prev) => ({
       ...prev,
       [fileId]: (prev[fileId] ?? 0) + 1,
@@ -260,13 +238,13 @@ function SubmittalMakerInner() {
       window.alert("Please select a PDF file for the document index.");
       return;
     }
-    const pdf = asPdfFile(file);
-    await putFile(CUSTOM_INDEX_FILE_ID, pdf);
-    setCustomIndexFile(pdf);
+    const normalized = asPdfFile(file);
+    await putFile(CUSTOM_INDEX_FILE_ID, normalized);
+    setCustomIndexFile(normalized);
     setCustomIndexMeta({
-      name: pdf.name,
-      size: pdf.size,
-      lastModified: pdf.lastModified,
+      name: file.name,
+      size: file.size,
+      lastModified: file.lastModified,
     });
     bumpThumbRevision(CUSTOM_INDEX_FILE_ID);
   }
@@ -280,6 +258,10 @@ function SubmittalMakerInner() {
 
   useEffect(() => {
     return subscribePdfEditSaved((msg) => {
+      if (msg.fileId === PREVIEW_EDIT_FILE_ID) {
+        setPreviewEditTick((n) => n + 1);
+        return;
+      }
       bumpThumbRevision(msg.fileId);
     });
   }, []);
@@ -287,7 +269,11 @@ function SubmittalMakerInner() {
   useEffect(() => {
     const edited = searchParams.get("edited")?.trim();
     if (!edited) return;
-    bumpThumbRevision(edited);
+    if (edited === PREVIEW_EDIT_FILE_ID) {
+      setPreviewEditTick((n) => n + 1);
+    } else {
+      bumpThumbRevision(edited);
+    }
     router.replace("/submittal-go", { scroll: false });
   }, [searchParams, router]);
 
@@ -319,11 +305,16 @@ function SubmittalMakerInner() {
     [thumbRevisions],
   );
 
+  if (checking || !session || !hydrated) {
+    return <AuthChecking />;
+  }
+
   async function saveNewAttachment() {
     const name = newAttachmentName.trim();
     if (!name) return;
 
     const id = crypto.randomUUID();
+    const remarks = newAttachmentRemarks.trim();
     let nextRow: AttachmentRow;
 
     if (newAttachmentAttached) {
@@ -338,9 +329,10 @@ function SubmittalMakerInner() {
         storedFileType: file.type,
         storedFileSize: file.size,
         storedFileLastModified: file.lastModified,
+        ...(remarks ? { remarks } : {}),
       };
     } else {
-      nextRow = { id, name, status: "na" };
+      nextRow = { id, name, status: "na", ...(remarks ? { remarks } : {}) };
     }
 
     setAttachments((prev) => {
@@ -359,6 +351,7 @@ function SubmittalMakerInner() {
     setIsAddingAttachment(false);
     setAddingAfterId(null);
     setNewAttachmentName("");
+    setNewAttachmentRemarks("");
     setNewAttachmentAttached(true);
     setNewAttachmentFile(null);
   }
@@ -374,35 +367,129 @@ function SubmittalMakerInner() {
     await deleteFile(id);
   }
 
-  if (!hydrated) {
-    return <PageLoading />;
+  async function removeStoredPdfPage(fileId: string, page: number, sectionId?: string) {
+    const stored = await getFile(fileId);
+    if (!stored || !isPdfFile(stored)) return;
+    const next = await removePdfPages(asPdfFile(stored), [page]);
+    if (!next) {
+      if (fileId === CUSTOM_INDEX_FILE_ID) {
+        await clearCustomIndex();
+        return;
+      }
+      if (sectionId) await removeAttachment(sectionId);
+      return;
+    }
+    await putFile(fileId, next);
+    if (fileId === CUSTOM_INDEX_FILE_ID) {
+      setCustomIndexFile(next);
+      setCustomIndexMeta({
+        name: next.name,
+        size: next.size,
+        lastModified: next.lastModified,
+      });
+    } else if (sectionId) {
+      setAttachments((prev) =>
+        prev.map((row) =>
+          row.id === sectionId
+            ? {
+                ...row,
+                storedFileSize: next.size,
+                storedFileLastModified: next.lastModified,
+              }
+            : row,
+        ),
+      );
+    }
+    bumpThumbRevision(fileId);
+  }
+
+  function submittalDownloadName(pdfRows: ProjectDetailRow[]) {
+    const projectLabelRow = pdfRows.find(
+      (r) => r.label.trim().toLowerCase() === "project",
+    );
+    const nameSource =
+      projectLabelRow?.value.trim() ||
+      pdfRows.map((r) => r.value.trim()).find((v) => v.length > 0) ||
+      "submittal";
+    const safeProject = nameSource
+      .replaceAll(/[^a-z0-9-_]+/gi, "-")
+      .replaceAll(/-+/g, "-")
+      .replaceAll(/(^-|-$)/g, "");
+    return `${safeProject || "submittal"}.pdf`;
+  }
+
+  async function buildCurrentSubmittalFile() {
+    const pdfRows: ProjectDetailRow[] = projectDetails.map(({ label, value }) => ({
+      label,
+      value,
+    }));
+    const downloadName = submittalDownloadName(pdfRows);
+
+    // Cover/index/heading edits live in the staged full preview PDF. Regenerating
+    // would drop them — download what the live preview is showing instead.
+    if (previewRef.current?.hasStagedEdits()) {
+      const staged =
+        (await getFile(PREVIEW_EDIT_FILE_ID)) ?? previewRef.current.getCurrentFile();
+      if (staged && isPdfFile(staged)) {
+        return new File([staged], downloadName, {
+          type: "application/pdf",
+          lastModified: staged.lastModified || Date.now(),
+        });
+      }
+    }
+
+    let indexForPdf = customIndexFile;
+    if (customIndexMeta && !indexForPdf) {
+      indexForPdf = await getFile(CUSTOM_INDEX_FILE_ID);
+    }
+    const bytes = await generateSubmittalPdf({
+      projectDetails: pdfRows,
+      attachments,
+      customIndexFile: indexForPdf,
+    });
+    const buf = (bytes.buffer as ArrayBuffer).slice(
+      bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength,
+    );
+    return new File([buf], downloadName, {
+      type: "application/pdf",
+    });
+  }
+
+  async function openInCustom() {
+    setIsOpeningCustom(true);
+    try {
+      await persistCustomSubmittalFromFile(await buildCurrentSubmittalFile());
+      router.push("/custom-submittal");
+    } catch {
+      window.alert("Could not open this submittal in Custom.");
+    } finally {
+      setIsOpeningCustom(false);
+    }
   }
 
   return (
     <div className="sg-page">
+      <AppHeader active="submittals" />
       <div className="sg-shell sg-shell-fluid flex min-h-0 flex-1 flex-col">
         <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(15rem,min(48vw,28rem))] items-stretch gap-4">
-          <div className="sg-panel min-h-0 min-w-0 overflow-x-auto overflow-y-auto">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <BrandMark />
-            <div className="flex items-center gap-2">
-              <Link href="/custom-submittal" className="sg-btn sg-btn-secondary h-10">
-                Custom submittal
-              </Link>
-            </div>
+          <div className="flex min-h-0 min-w-0 flex-col gap-2 overflow-x-auto overflow-y-auto">
+        <div className="sg-panel flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="sg-title">New submittal</h1>
+            <p className="sg-subtitle">
+              Fill in project details, add attachments, then generate the PDF.
+            </p>
           </div>
+        </div>
 
-          <div className="sg-divider" />
-
-        <div>
+        <div className="sg-panel">
           <h2 className="sg-section-title">Project details</h2>
 
-          <div className="mt-4 space-y-3">
-            {projectDetails.map((row, index) => {
-              const isLast = index === projectDetails.length - 1;
-              return (
-              <div key={row.id} className="group/detail">
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+          <div className="mt-4">
+            {projectDetails.map((row) => (
+              <div key={row.id} className="group/row relative">
+                <div className="flex flex-col gap-2 border-b border-[var(--sg-hairline)] py-3 sm:flex-row sm:items-center sm:gap-3">
                   <input
                     aria-label="Company name"
                     value={row.label}
@@ -443,104 +530,89 @@ function SubmittalMakerInner() {
                     </button>
                   ) : null}
                 </div>
-
-                <div
-                  className={
-                    isLast
-                      ? "grid grid-rows-[1fr]"
-                      : "grid grid-rows-[0fr] transition-[grid-template-rows] duration-150 ease-out group-hover/detail:grid-rows-[1fr] focus-within:grid-rows-[1fr]"
+                <RowInsertRule
+                  label="Add project detail row below"
+                  onAdd={() =>
+                    setProjectDetails((prev) => {
+                      const index = prev.findIndex((r) => r.id === row.id);
+                      if (index < 0) return [...prev, newDetailRow()];
+                      const copy = prev.slice();
+                      copy.splice(index + 1, 0, newDetailRow());
+                      return copy;
+                    })
                   }
-                >
-                  <div className="overflow-hidden">
-                    <div className="flex justify-end pt-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setProjectDetails((prev) => {
-                            const index = prev.findIndex((r) => r.id === row.id);
-                            if (index < 0) return [...prev, newDetailRow()];
-                            const copy = prev.slice();
-                            copy.splice(index + 1, 0, newDetailRow());
-                            return copy;
-                          })
-                        }
-                        className="sg-btn sg-btn-secondary sg-btn-icon"
-                        aria-label="Add project detail row below"
-                        title="Add row below"
-                      >
-                        +
-                      </button>
-                    </div>
-                  </div>
-                </div>
+                />
               </div>
-              );
-            })}
+            ))}
           </div>
         </div>
 
-        <div className="mt-10">
-          <h2 className="sg-section-title">Document index</h2>
-          <p className="mt-1 text-sm text-[var(--sg-muted)]">
-            Optional. Upload index page. If none is attached, it will be auto-generated.
-          </p>
-
-          <div className="mt-4 rounded-[1rem] border border-[var(--sg-line)] bg-white/60 p-4">
-            {customIndexFile ? (
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex min-w-0 items-center gap-3">
-                  <PdfThumb file={customIndexFile} width={72} />
-                  <div className="min-w-0">
-                    <div className="truncate text-sm font-semibold">
-                      {customIndexMeta?.name || customIndexFile.name}
-                    </div>
-                    <div className="mt-1 text-xs text-[var(--sg-muted)]">Uploaded index</div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void clearCustomIndex()}
-                  className="sg-icon-action sg-icon-action-danger"
-                  aria-label="Remove"
-                  title="Remove"
-                >
-                  <TrashIcon />
-                </button>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                <label
-                  htmlFor={customIndexInputId}
-                  className="sg-btn sg-btn-primary h-10 cursor-pointer"
-                >
-                  Upload index PDF
-                </label>
-                <span className="text-xs text-[var(--sg-muted)]">
-                  Default: auto-generated document index
-                </span>
-              </div>
-            )}
-            <input
-              id={customIndexInputId}
-              type="file"
-              className="hidden"
-              accept="application/pdf,.pdf"
-              onChange={(e) => {
-                const file = e.target.files?.[0] ?? null;
-                e.target.value = "";
-                void uploadCustomIndex(file);
-              }}
-            />
+        <div className="sg-panel flex flex-wrap items-center gap-4">
+          <div className="min-w-0 flex-1">
+            <h2 className="sg-section-title">Document index</h2>
+            <p className="sg-subtitle">
+              Optional. Upload index page. If none is attached, it will be auto-generated.
+            </p>
           </div>
+          {customIndexFile ? (
+            <div className="flex min-w-0 items-center gap-3">
+              <PdfThumb file={customIndexFile} width={40} />
+              <div className="min-w-0">
+                <div className="truncate text-sm font-semibold">
+                  {customIndexMeta?.name || customIndexFile.name}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void clearCustomIndex()}
+                className="sg-icon-action sg-icon-action-danger"
+                aria-label="Remove"
+                title="Remove"
+              >
+                <TrashIcon />
+              </button>
+            </div>
+          ) : (
+            <label htmlFor={customIndexInputId} className="sg-btn sg-btn-secondary cursor-pointer">
+              Upload index PDF
+            </label>
+          )}
+          <input
+            id={customIndexInputId}
+            type="file"
+            className="hidden"
+            accept="application/pdf,.pdf"
+            onChange={(e) => {
+              const file = e.target.files?.[0] ?? null;
+              e.target.value = "";
+              void uploadCustomIndex(file);
+            }}
+          />
         </div>
 
-        <div className="mt-10">
-          <h2 className="sg-section-title">Attachments</h2>
+        <div className="sg-panel !p-0">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+            <div>
+              <h2 className="sg-section-title">Attachments</h2>
+              {attachments.length > 1 ? (
+                <p className="sg-subtitle">Use the drag handle to reorder</p>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              onClick={() => openAddAttachment(attachments.length ? attachments[attachments.length - 1]!.id : null)}
+              className="sg-btn sg-btn-secondary"
+            >
+              Add attachment
+            </button>
+          </div>
 
           {isAddingAttachment && addingAfterId === null ? (
             <AttachmentAddRow
               name={newAttachmentName}
               setName={setNewAttachmentName}
+              remarks={newAttachmentRemarks}
+              setRemarks={setNewAttachmentRemarks}
               attached={newAttachmentAttached}
               setAttached={(v) => {
                 setNewAttachmentAttached(v);
@@ -554,149 +626,71 @@ function SubmittalMakerInner() {
             />
           ) : null}
 
-          <div className="mt-4 space-y-2">
+          <div>
             {attachments.length === 0 && !(isAddingAttachment && addingAfterId === null) ? (
-              <button
-                type="button"
-                onClick={() => openAddAttachment(null)}
-                className="sg-empty w-full cursor-pointer text-left transition-colors hover:text-[var(--sg-ink)]"
-              >
-                Click{" "}
-                <span className="font-semibold text-[var(--sg-accent)] underline-offset-2 hover:underline">
-                  here
-                </span>{" "}
-                to add files.
-              </button>
-            ) : attachments.length === 0 ? null : (
-              attachments.map((row, index) => {
-                const isLast = index === attachments.length - 1;
-                return (
-                <div key={row.id} className="group/attachment">
-                  <div className="sg-list-item flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="flex min-w-0 items-center gap-3">
-                      <AttachmentThumb
-                        attachmentId={row.id}
-                        status={row.status}
-                        revision={thumbRevisions[row.id] ?? 0}
-                      />
-                      <div className="min-w-0">
-                        <div className="truncate text-sm font-semibold">{row.name}</div>
-                        <div className="mt-1 text-xs text-[var(--sg-muted)]">
-                          {row.status === "na"
-                            ? "NA"
-                            : row.storedFileName
-                              ? `Attached: ${row.storedFileName}`
-                              : "Attached"}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      {row.status === "attached" ? (
-                        <button
-                          type="button"
-                          onClick={() => editAttachment(row)}
-                          className="sg-icon-action"
-                          aria-label="Edit"
-                          title="Edit"
-                        >
-                          <EditIcon />
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        onClick={() => removeAttachment(row.id)}
-                        className="sg-icon-action sg-icon-action-danger"
-                        aria-label="Remove"
-                        title="Remove"
-                      >
-                        <TrashIcon />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div
-                    className={
-                      isLast
-                        ? "grid grid-rows-[1fr]"
-                        : "grid grid-rows-[0fr] transition-[grid-template-rows] duration-150 ease-out group-hover/attachment:grid-rows-[1fr] focus-within:grid-rows-[1fr]"
-                    }
-                  >
-                    <div className="overflow-hidden">
-                      <div className="flex justify-end pt-1.5">
-                        <button
-                          type="button"
-                          onClick={() => openAddAttachment(row.id)}
-                          className="sg-btn sg-btn-secondary sg-btn-icon"
-                          aria-label="Add attachment below"
-                          title="Add attachment below"
-                        >
-                          +
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  {isAddingAttachment && addingAfterId === row.id ? (
-                    <AttachmentAddRow
-                      name={newAttachmentName}
-                      setName={setNewAttachmentName}
-                      attached={newAttachmentAttached}
-                      setAttached={(v) => {
-                        setNewAttachmentAttached(v);
-                        if (!v) setNewAttachmentFile(null);
-                      }}
-                      file={newAttachmentFile}
-                      setFile={setNewAttachmentFile}
-                      canSave={addFormCanSave}
-                      onSave={saveNewAttachment}
-                      onCancel={resetAddAttachmentForm}
-                    />
-                  ) : null}
-                </div>
-                );
-              })
+              <div className="p-4">
+                <button
+                  type="button"
+                  onClick={() => openAddAttachment(null)}
+                  className="sg-empty w-full cursor-pointer text-left transition-colors hover:text-[var(--sg-ink)]"
+                >
+                  Click{" "}
+                  <span className="font-semibold text-[var(--sg-accent)] underline-offset-2 hover:underline">
+                    here
+                  </span>{" "}
+                  to add files.
+                </button>
+              </div>
+            ) : (
+              <AttachmentList
+                attachments={attachments}
+                thumbRevisions={thumbRevisions}
+                addingAfterId={addingAfterId}
+                isAddingAttachment={isAddingAttachment}
+                onReorder={setAttachments}
+                onEdit={editAttachment}
+                onRemove={(id) => void removeAttachment(id)}
+                onAddBelow={openAddAttachment}
+                onSelect={(row) => previewRef.current?.scrollToSection(row.id)}
+                addForm={
+                  <AttachmentAddRow
+                    name={newAttachmentName}
+                    setName={setNewAttachmentName}
+                    remarks={newAttachmentRemarks}
+                    setRemarks={setNewAttachmentRemarks}
+                    attached={newAttachmentAttached}
+                    setAttached={(v) => {
+                      setNewAttachmentAttached(v);
+                      if (!v) setNewAttachmentFile(null);
+                    }}
+                    file={newAttachmentFile}
+                    setFile={setNewAttachmentFile}
+                    canSave={addFormCanSave}
+                    onSave={saveNewAttachment}
+                    onCancel={resetAddAttachmentForm}
+                  />
+                }
+              />
             )}
           </div>
         </div>
 
-        <div className="mt-10 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-end">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-end">
           <button
             type="button"
-            disabled={isGenerating}
+            disabled={isGenerating || isOpeningCustom}
+            onClick={() => void openInCustom()}
+            className="sg-btn sg-btn-secondary"
+          >
+            {isOpeningCustom ? "Opening Custom…" : "Go To Custom"}
+          </button>
+          <button
+            type="button"
+            disabled={isGenerating || isOpeningCustom}
             onClick={async () => {
               try {
                 setIsGenerating(true);
-                const pdfRows: ProjectDetailRow[] = projectDetails.map(({ label, value }) => ({
-                  label,
-                  value,
-                }));
-                let indexForPdf = customIndexFile;
-                if (customIndexMeta && !indexForPdf) {
-                  indexForPdf = await getFile(CUSTOM_INDEX_FILE_ID);
-                }
-                const bytes = await generateSubmittalPdf({
-                  projectDetails: pdfRows,
-                  attachments,
-                  customIndexFile: indexForPdf,
-                });
-                const buf = (bytes.buffer as ArrayBuffer).slice(
-                  bytes.byteOffset,
-                  bytes.byteOffset + bytes.byteLength,
-                );
-                const projectLabelRow = pdfRows.find(
-                  (r) => r.label.trim().toLowerCase() === "project",
-                );
-                const nameSource =
-                  projectLabelRow?.value.trim() ||
-                  pdfRows.map((r) => r.value.trim()).find((v) => v.length > 0) ||
-                  "submittal";
-                const safeProject = nameSource
-                  .replaceAll(/[^a-z0-9-_]+/gi, "-")
-                  .replaceAll(/-+/g, "-")
-                  .replaceAll(/(^-|-$)/g, "");
-                const rawFile = new File([buf], `${safeProject || "submittal"}.pdf`, {
-                  type: "application/pdf",
-                });
+                const rawFile = await buildCurrentSubmittalFile();
                 const { file: outFile, stillOverLimit } =
                   await compressPdfUnderMaxBytes(rawFile);
                 if (stillOverLimit) {
@@ -725,10 +719,26 @@ function SubmittalMakerInner() {
           </div>
 
           <SubmittalLivePreview
+            ref={previewRef}
             projectDetails={previewDetails}
             attachments={attachments}
             revisionKey={previewRevisionKey}
+            previewEditTick={previewEditTick}
             useCustomIndex={Boolean(customIndexFile)}
+            lockPageWidth={isAddingAttachment}
+            onRemovePage={(info) => {
+              if (info.heading && info.sectionId) {
+                setAttachments((prev) =>
+                  prev.map((row) =>
+                    row.id === info.sectionId ? { ...row, hideHeading: true } : row,
+                  ),
+                );
+                return;
+              }
+              if (info.fileId && info.page != null) {
+                void removeStoredPdfPage(info.fileId, info.page, info.sectionId);
+              }
+            }}
           />
         </div>
       </div>
@@ -739,6 +749,8 @@ function SubmittalMakerInner() {
 function AttachmentAddRow({
   name,
   setName,
+  remarks,
+  setRemarks,
   attached,
   setAttached,
   file,
@@ -749,6 +761,8 @@ function AttachmentAddRow({
 }: {
   name: string;
   setName: (v: string) => void;
+  remarks: string;
+  setRemarks: (v: string) => void;
   attached: boolean;
   setAttached: (v: boolean) => void;
   file: File | null;
@@ -781,6 +795,7 @@ function AttachmentAddRow({
       return;
     }
 
+    // Single file: set immediately (no merge) so upload always feels instant.
     if (all.length === 1) {
       const only = all[0]!;
       setFile(only);
@@ -833,13 +848,15 @@ function AttachmentAddRow({
       );
     }
     if (uploadedCount > 0) {
-      parts.push(`${uploadedCount} uploaded file${uploadedCount === 1 ? "" : "s"}`);
+      parts.push(
+        `${uploadedCount} uploaded file${uploadedCount === 1 ? "" : "s"}`,
+      );
     }
     return parts.length > 0 ? parts.join(" + ") : null;
   })();
 
   return (
-    <div className="mt-4 rounded-[1rem] border border-[var(--sg-line)] bg-white/60 p-4">
+    <div className="border-t border-[var(--sg-hairline)] bg-[var(--sg-accent-soft)] p-5">
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:items-end">
         <div className="sm:col-span-3">
           <CompanyDocumentsPicker
@@ -859,6 +876,16 @@ function AttachmentAddRow({
             onChange={(e) => setName(e.target.value)}
             className="sg-input"
             placeholder="e.g. Product data sheet"
+          />
+        </div>
+
+        <div className="sm:col-span-3">
+          <label className="sg-label">Remarks</label>
+          <input
+            value={remarks}
+            onChange={(e) => setRemarks(e.target.value)}
+            className="sg-input"
+            placeholder="Optional — shown on the document index"
           />
         </div>
 

@@ -1,11 +1,17 @@
 /**
  * User-managed company document library.
  * PDFs are stored in IndexedDB on this device and survive app updates.
+ * Files over 1 MB are compressed toward that size on upload; if still over, they are stored as-is.
  */
+
+import { compressPdfUnderMaxBytes } from "./pdf/compressPdf";
 
 const DB_NAME = "submittal-company-docs";
 const DB_VERSION = 1;
 const STORE_NAME = "documents";
+
+/** Soft target for each company-document PDF; larger files are compressed toward this. */
+export const MAX_COMPANY_DOCUMENT_BYTES = 1 * 1024 * 1024;
 
 export type CompanyDocument = {
   id: string;
@@ -20,8 +26,11 @@ type CompanyDocumentRecord = CompanyDocument & {
   file: File;
 };
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -29,9 +38,23 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_NAME, { keyPath: "id" });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
   });
+  return dbPromise;
 }
 
 function runStore<T>(
@@ -41,16 +64,19 @@ function runStore<T>(
   return openDb().then(
     (db) =>
       new Promise<T>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, mode);
+        let tx: IDBTransaction;
+        try {
+          tx = db.transaction(STORE_NAME, mode);
+        } catch (err) {
+          dbPromise = null;
+          reject(err);
+          return;
+        }
         const store = tx.objectStore(STORE_NAME);
         const req = run(store);
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
-        tx.oncomplete = () => db.close();
-        tx.onerror = () => {
-          db.close();
-          reject(tx.error);
-        };
+        tx.onerror = () => reject(tx.error);
       }),
   );
 }
@@ -78,6 +104,61 @@ function toMeta(record: CompanyDocumentRecord): CompanyDocument {
 export function isPdfFile(file: File): boolean {
   if (file.type === "application/pdf") return true;
   return file.name.toLowerCase().endsWith(".pdf");
+}
+
+export function isWithinCompanyDocumentSizeLimit(file: File): boolean {
+  return file.size <= MAX_COMPANY_DOCUMENT_BYTES;
+}
+
+/**
+ * Compress toward the soft 1 MB target when over it.
+ * Always returns a PDF to store — even if still over the target.
+ */
+export async function prepareCompanyDocumentFile(file: File): Promise<File> {
+  if (file.size <= MAX_COMPANY_DOCUMENT_BYTES) return file;
+  const { file: compressed } = await compressPdfUnderMaxBytes(
+    file,
+    MAX_COMPANY_DOCUMENT_BYTES,
+  );
+  return compressed.size < file.size ? compressed : file;
+}
+
+/** Filter uploads to valid PDFs. Throws only when nothing is usable. */
+export function validateCompanyDocumentFiles(files: File[]): {
+  accepted: File[];
+  skippedMessage: string | null;
+} {
+  if (files.length === 0) {
+    throw new Error("No files selected.");
+  }
+
+  const rejected: string[] = [];
+  const accepted: File[] = [];
+
+  for (const file of files) {
+    const name = file.name.trim() || "document.pdf";
+    if (!isPdfFile(file)) {
+      rejected.push(`${name} (not a PDF)`);
+      continue;
+    }
+    accepted.push(file);
+  }
+
+  if (accepted.length === 0) {
+    throw new Error(
+      rejected.length > 0
+        ? `Could not add: ${rejected.join(", ")}. Only PDF files are allowed.`
+        : "Only PDF files are allowed.",
+    );
+  }
+
+  return {
+    accepted,
+    skippedMessage:
+      rejected.length > 0
+        ? `Skipped: ${rejected.join(", ")}. Only PDF files are allowed.`
+        : null,
+  };
 }
 
 export async function listCompanyDocuments(): Promise<CompanyDocument[]> {
@@ -109,11 +190,19 @@ export async function loadCompanyDocuments(ids: string[]): Promise<File[]> {
 
 /**
  * Add one or more PDFs to the library.
+ * Files over 1 MB are compressed toward that size; if still over, they are stored anyway.
  * Same filename (case-insensitive) replaces the existing entry.
  */
-export async function addCompanyDocuments(files: File[]): Promise<CompanyDocument[]> {
-  const pdfs = files.filter(isPdfFile);
-  if (pdfs.length === 0) return [];
+export async function addCompanyDocuments(files: File[]): Promise<{
+  added: CompanyDocument[];
+  skippedMessage: string | null;
+}> {
+  const { accepted: pdfs, skippedMessage } = validateCompanyDocumentFiles(files);
+
+  const prepared: File[] = [];
+  for (const file of pdfs) {
+    prepared.push(await prepareCompanyDocumentFile(file));
+  }
 
   const existing = await runStore<CompanyDocumentRecord[]>("readonly", (store) => store.getAll());
   const byName = new Map(
@@ -126,7 +215,7 @@ export async function addCompanyDocuments(files: File[]): Promise<CompanyDocumen
     const tx = db.transaction(STORE_NAME, "readwrite");
     const store = tx.objectStore(STORE_NAME);
 
-    for (const file of pdfs) {
+    for (const file of prepared) {
       const fileName = file.name.trim() || "document.pdf";
       const prior = byName.get(fileName.toLowerCase());
       const id = prior?.id ?? crypto.randomUUID();
@@ -145,17 +234,11 @@ export async function addCompanyDocuments(files: File[]): Promise<CompanyDocumen
       added.push(toMeta(record));
     }
 
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error);
-    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
   });
 
-  return added;
+  return { added, skippedMessage };
 }
 
 export async function removeCompanyDocument(id: string): Promise<void> {

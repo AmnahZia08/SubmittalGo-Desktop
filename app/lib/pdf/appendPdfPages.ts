@@ -1,4 +1,8 @@
 import { PDFDocument } from "pdf-lib";
+import { getPdfBytes } from "./pdfBytes";
+import { ensurePdfJsWorker } from "./pdfWorker";
+
+export { ensurePdfJsWorker, ensurePdfWorker } from "./pdfWorker";
 
 type PdfJsDocument = {
   numPages: number;
@@ -13,17 +17,25 @@ type PdfJsDocument = {
   destroy: () => Promise<void>;
 };
 
-let workerReady = false;
+const libDocCache = new WeakMap<Uint8Array, Promise<PDFDocument>>();
+const encryptedCache = new WeakMap<Uint8Array, boolean>();
 
-/** Configure pdf.js worker once (browser only). */
-export async function ensurePdfJsWorker() {
-  if (workerReady || typeof window === "undefined") return;
-  const { pdfjs } = await import("react-pdf");
-  pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-    "pdfjs-dist/build/pdf.worker.min.mjs",
-    import.meta.url,
-  ).toString();
-  workerReady = true;
+/** Parse a PDF once per byte buffer. Reused across preview regenerations. */
+export async function loadPdfLibDocument(bytes: Uint8Array): Promise<PDFDocument> {
+  let pending = libDocCache.get(bytes);
+  if (!pending) {
+    pending = PDFDocument.load(bytes, { ignoreEncryption: true })
+      .then((doc) => {
+        encryptedCache.set(bytes, doc.isEncrypted);
+        return doc;
+      })
+      .catch((err) => {
+        libDocCache.delete(bytes);
+        throw err;
+      });
+    libDocCache.set(bytes, pending);
+  }
+  return pending;
 }
 
 async function openPdfJsDocument(bytes: Uint8Array): Promise<PdfJsDocument> {
@@ -84,19 +96,11 @@ async function appendRasterizedPages(
  * (important for encrypted certs that must be rasterized via pdf.js).
  */
 export class PdfPageAppender {
-  private libDocs = new WeakMap<Uint8Array, PDFDocument>();
   private jsDocs = new WeakMap<Uint8Array, PdfJsDocument>();
-  private encrypted = new WeakMap<Uint8Array, boolean>();
   private activeJsDocs = new Set<PdfJsDocument>();
 
   private async getLibDoc(bytes: Uint8Array) {
-    let doc = this.libDocs.get(bytes);
-    if (!doc) {
-      doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-      this.libDocs.set(bytes, doc);
-      this.encrypted.set(bytes, doc.isEncrypted);
-    }
-    return doc;
+    return loadPdfLibDocument(bytes);
   }
 
   private async getJsDoc(bytes: Uint8Array) {
@@ -117,7 +121,7 @@ export class PdfPageAppender {
     const valid = pages.filter((n) => n >= 1 && n <= count);
     if (valid.length === 0) return;
 
-    if (this.encrypted.get(bytes)) {
+    if (encryptedCache.get(bytes)) {
       const jsDoc = await this.getJsDoc(bytes);
       await appendRasterizedPages(out, jsDoc, valid);
       return;
@@ -167,8 +171,7 @@ export async function mergePdfFiles(files: File[]): Promise<Uint8Array> {
   const appender = new PdfPageAppender();
   try {
     for (const file of files) {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      await appender.appendPages(out, bytes);
+      await appender.appendPages(out, await getPdfBytes(file));
     }
     return out.save();
   } finally {

@@ -5,15 +5,19 @@ import {
   Font,
   Image as PdfImage,
   Page,
+  Path,
   StyleSheet,
+  Svg,
   Text,
   View,
   pdf,
 } from "@react-pdf/renderer";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
-import { getFile } from "../fileStore";
 import { isPdfFile } from "../companyDocuments";
-import { appendPdfPages } from "./appendPdfPages";
+import { getFile } from "../fileStore";
+import { PdfPageAppender } from "./appendPdfPages";
+import { asPdfFile } from "./pdfFiles";
+import { getPdfBytes } from "./pdfBytes";
 
 export type ProjectDetailRow = {
   label: string;
@@ -28,6 +32,10 @@ export type AttachmentRow = {
   storedFileType?: string;
   storedFileSize?: number;
   storedFileLastModified?: number;
+  /** When true, the generated title page for this attachment is omitted. */
+  hideHeading?: boolean;
+  /** Optional note shown in the auto-generated Document Index remarks column. */
+  remarks?: string;
 };
 
 const NOTO_SANS_FAMILY = "NotoSans";
@@ -38,8 +46,8 @@ const colors = {
   line: "#d7e0ea",
   soft: "#f4f7fa",
   softAlt: "#eef3f7",
-  accent: "#0f766e",
-  accentSoft: "#e7f7f3",
+  accent: "#06373A",
+  accentSoft: "#e6efef",
   white: "#ffffff",
 };
 
@@ -68,11 +76,6 @@ async function ensurePdfFonts() {
       Font.register({
         family: NOTO_SANS_FAMILY,
         src: `data:font/ttf;base64,${b64}`,
-      });
-
-      Font.registerEmojiSource({
-        format: "png",
-        url: "https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/",
       });
     })();
   }
@@ -199,9 +202,6 @@ function createPdfStyles() {
       fontSize: 10,
       color: colors.ink,
     },
-    cellKeyAlt: {
-      backgroundColor: "#dff3ee",
-    },
     cellValue: {
       width: "66%",
       paddingVertical: 9,
@@ -242,16 +242,14 @@ function createPdfStyles() {
     },
     indexSno: { width: "10%", textAlign: "center" as const },
     indexDesc: { width: "46%" },
-    indexYN: { width: "10%", textAlign: "center" as const },
+    indexYN: { width: "7%", textAlign: "center" as const },
     indexMark: {
-      width: "10%",
-      textAlign: "center" as const,
-      fontFamily: NOTO_SANS_FAMILY,
-      fontSize: 12,
-      color: colors.accent,
+      width: "7%",
+      alignItems: "center",
+      justifyContent: "center",
       paddingVertical: 8,
     },
-    indexRemarks: { width: "14%" },
+    indexRemarks: { width: "23%" },
     emptyIndex: {
       paddingVertical: 16,
       paddingHorizontal: 12,
@@ -273,29 +271,39 @@ function createPdfStyles() {
       borderRadius: 2,
     },
     naPageBody: {
-      flexGrow: 1,
+      position: "absolute",
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
       justifyContent: "center",
       alignItems: "center",
-      marginTop: 80,
-      marginBottom: 80,
     },
     naPageText: {
       fontSize: 16,
       fontFamily: "Helvetica",
-      fontWeight: 400,
       color: colors.ink,
-      textAlign: "center" as const,
+      textAlign: "center",
     },
   });
 }
 
+let logoDataUrlPromise: Promise<string | null> | null = null;
+
 async function fetchLogoDataUrl(): Promise<string | null> {
+  if (!logoDataUrlPromise) {
+    logoDataUrlPromise = loadLogoDataUrl();
+  }
+  return logoDataUrlPromise;
+}
+
+async function loadLogoDataUrl(): Promise<string | null> {
   // Prefer JPEG/PNG — react-pdf does not reliably render WebP.
   const candidates = ["/assets/logo.jpg", "/assets/logo.png", "/assets/logo.webp"];
 
   for (const url of candidates) {
     try {
-      const res = await fetch(url, { cache: "no-store" });
+      const res = await fetch(url);
       if (!res.ok) continue;
       const blob = await res.blob();
       if (!blob.size) continue;
@@ -327,7 +335,22 @@ function StatusMark({
   active: boolean;
   styles: ReturnType<typeof createPdfStyles>;
 }) {
-  return <Text style={styles.indexMark}>{active ? "✅" : ""}</Text>;
+  return (
+    <View style={styles.indexMark}>
+      {active ? (
+        <Svg width={11} height={11} viewBox="0 0 12 12">
+          <Path
+            d="M2.1 6.2 L4.9 9.1 L10 3"
+            stroke={colors.accent}
+            strokeWidth={1.8}
+            fill="none"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </Svg>
+      ) : null}
+    </View>
+  );
 }
 
 function BaseSubmittalDoc({
@@ -375,17 +398,12 @@ function BaseSubmittalDoc({
         <View style={styles.table}>
           {details.map(([k, v], idx) => {
             const isLast = idx === details.length - 1;
-            const alt = idx % 2 === 1;
             return (
               <View
                 key={`${idx}-${k}`}
-                style={[
-                  styles.row,
-                  alt ? styles.rowAlt : {},
-                  isLast ? { borderBottomWidth: 0 } : {},
-                ]}
+                style={[styles.row, isLast ? { borderBottomWidth: 0 } : {}]}
               >
-                <Text style={[styles.cellKey, alt ? styles.cellKeyAlt : {}]}>{k}</Text>
+                <Text style={styles.cellKey}>{k}</Text>
                 <Text style={styles.cellValue}>{v || "—"}</Text>
               </View>
             );
@@ -439,7 +457,9 @@ function BaseSubmittalDoc({
                     <StatusMark active={yes} styles={styles} />
                     <StatusMark active={no} styles={styles} />
                     <StatusMark active={na} styles={styles} />
-                    <Text style={[styles.indexCell, styles.indexRemarks]} />
+                    <Text style={[styles.indexCell, styles.indexRemarks]}>
+                      {a.remarks?.trim() ?? ""}
+                    </Text>
                   </View>
                 );
               })
@@ -450,23 +470,27 @@ function BaseSubmittalDoc({
 
       {/* Heading pages for each attachment; NA items get a placeholder page after the heading. */}
       {attachments.flatMap((a) => {
-        const heading = (
-          <Page key={`${a.id}-heading`} size="A4" style={styles.page}>
-            <PageBorder styles={styles} />
-            <Text style={styles.headingPageTitle}>{a.name || "Untitled"}</Text>
-            <View style={styles.headingRule} />
-          </Page>
-        );
-        if (a.status !== "na") return [heading];
-        return [
-          heading,
-          <Page key={`${a.id}-na`} size="A4" style={styles.page}>
-            <PageBorder styles={styles} />
-            <View style={styles.naPageBody}>
-              <Text style={styles.naPageText}>Not applicable</Text>
-            </View>
-          </Page>,
-        ];
+        const pages = [];
+        if (!a.hideHeading) {
+          pages.push(
+            <Page key={`${a.id}-heading`} size="A4" style={styles.page}>
+              <PageBorder styles={styles} />
+              <Text style={styles.headingPageTitle}>{a.name || "Untitled"}</Text>
+              <View style={styles.headingRule} />
+            </Page>,
+          );
+        }
+        if (a.status === "na") {
+          pages.push(
+            <Page key={`${a.id}-na`} size="A4" style={styles.page}>
+              <PageBorder styles={styles} />
+              <View style={styles.naPageBody}>
+                <Text style={styles.naPageText}>Not applicable</Text>
+              </View>
+            </Page>,
+          );
+        }
+        return pages;
       })}
     </Document>
   );
@@ -509,68 +533,71 @@ export async function generateSubmittalPdf({
 
   const logoDataUrl = await fetchLogoDataUrl();
   const useCustomIndex = Boolean(customIndexFile);
+  const appender = new PdfPageAppender();
 
-  // 1) Render base pages (cover + optional index + headings) using react-pdf
-  const baseBlob = await pdf(
-    <BaseSubmittalDoc
-      logoDataUrl={logoDataUrl}
-      projectDetails={projectDetails}
-      attachments={attachments}
-      styles={pdfStyles}
-      includeGeneratedIndex={!useCustomIndex}
-    />,
-  ).toBlob();
+  try {
+    // 1) Render base pages (cover + optional index + headings) using react-pdf
+    const baseBlob = await pdf(
+      <BaseSubmittalDoc
+        logoDataUrl={logoDataUrl}
+        projectDetails={projectDetails}
+        attachments={attachments}
+        styles={pdfStyles}
+        includeGeneratedIndex={!useCustomIndex}
+      />,
+    ).toBlob();
 
-  const baseBytes = new Uint8Array(await baseBlob.arrayBuffer());
-  const baseDoc = await PDFDocument.load(baseBytes, { ignoreEncryption: true });
-  const outDoc = await PDFDocument.create();
+    const baseBytes = new Uint8Array(await baseBlob.arrayBuffer());
+    const baseDoc = await PDFDocument.load(baseBytes, { ignoreEncryption: true });
+    const outDoc = await PDFDocument.create();
 
-  // Cover
-  if (baseDoc.getPageCount() > 0) {
-    const [cover] = await outDoc.copyPages(baseDoc, [0]);
-    outDoc.addPage(cover);
-  }
-
-  // Index: custom PDF pages, or the generated Document Index page
-  let nextBasePage = 1;
-  if (useCustomIndex && customIndexFile) {
-    const indexBytes = new Uint8Array(await customIndexFile.arrayBuffer());
-    await appendPdfPages(outDoc, indexBytes);
-  } else if (baseDoc.getPageCount() > 1) {
-    const [indexPage] = await outDoc.copyPages(baseDoc, [1]);
-    outDoc.addPage(indexPage);
-    nextBasePage = 2;
-  }
-
-  // 2) For each attachment: add its heading page, then NA placeholder or attached PDF pages.
-  for (let i = 0; i < attachments.length; i++) {
-    const a = attachments[i];
-    if (nextBasePage < baseDoc.getPageCount()) {
-      const [heading] = await outDoc.copyPages(baseDoc, [nextBasePage]);
-      outDoc.addPage(heading);
-      nextBasePage += 1;
+    // Cover
+    if (baseDoc.getPageCount() > 0) {
+      const [cover] = await outDoc.copyPages(baseDoc, [0]);
+      outDoc.addPage(cover);
     }
 
-    if (a.status === "na") {
-      if (nextBasePage < baseDoc.getPageCount()) {
-        const [naPage] = await outDoc.copyPages(baseDoc, [nextBasePage]);
-        outDoc.addPage(naPage);
+    // Index: custom PDF pages, or the generated Document Index page
+    let nextBasePage = 1;
+    if (useCustomIndex && customIndexFile && isPdfFile(customIndexFile)) {
+      await appender.appendPages(outDoc, await getPdfBytes(asPdfFile(customIndexFile)));
+    } else if (baseDoc.getPageCount() > 1) {
+      const [indexPage] = await outDoc.copyPages(baseDoc, [1]);
+      outDoc.addPage(indexPage);
+      nextBasePage = 2;
+    }
+
+    // 2) For each attachment: add its heading page, then NA placeholder or attached PDF pages.
+    for (let i = 0; i < attachments.length; i++) {
+      const a = attachments[i];
+      if (!a.hideHeading && nextBasePage < baseDoc.getPageCount()) {
+        const [heading] = await outDoc.copyPages(baseDoc, [nextBasePage]);
+        outDoc.addPage(heading);
         nextBasePage += 1;
       }
-      continue;
+
+      if (a.status === "na") {
+        if (nextBasePage < baseDoc.getPageCount()) {
+          const [naPage] = await outDoc.copyPages(baseDoc, [nextBasePage]);
+          outDoc.addPage(naPage);
+          nextBasePage += 1;
+        }
+        continue;
+      }
+
+      if (a.status !== "attached") continue;
+
+      const file = await getFile(a.id);
+      if (!file || !isPdfFile(file)) continue;
+
+      await appender.appendPages(outDoc, await getPdfBytes(asPdfFile(file)));
     }
 
-    if (a.status !== "attached") continue;
+    // 3) Number every page using the final total (includes attachment content).
+    await stampPageNumbers(outDoc);
 
-    const file = await getFile(a.id);
-    if (!file || !isPdfFile(file)) continue;
-
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    await appendPdfPages(outDoc, bytes);
+    return await outDoc.save();
+  } finally {
+    await appender.destroy();
   }
-
-  // 3) Number every page using the final total (includes attachment content).
-  await stampPageNumbers(outDoc);
-
-  return await outDoc.save();
 }
