@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { deleteFile, getFile, putFile } from "../lib/fileStore";
+import { deleteFile, getFile, getFileRetry, putFile } from "../lib/fileStore";
 import {
   generateSubmittalPdf,
   type AttachmentRow,
@@ -15,6 +15,7 @@ import {
   openPdfEditTab,
   CUSTOM_INDEX_FILE_ID,
   PREVIEW_EDIT_FILE_ID,
+  hasStagedPreviewEditFlag,
   subscribePdfEditSaved,
 } from "../lib/pdf/pdfEditNav";
 import { AppHeader } from "../components/AppHeader";
@@ -29,109 +30,17 @@ import {
 } from "../components/SubmittalLivePreview";
 import { AuthChecking, useRequireSession } from "../lib/auth/useRequireSession";
 import { isPdfFile } from "../lib/companyDocuments";
-
-const ATTACHMENTS_STORAGE_KEY = "sm_attachments_v1";
-const PROJECT_DETAILS_STORAGE_KEY = "sm_project_details_v1";
-const CUSTOM_INDEX_STORAGE_KEY = "sm_custom_index_v1";
-
-type CustomIndexMeta = {
-  name: string;
-  size: number;
-  lastModified: number;
-};
-
-type ProjectDetailRowState = ProjectDetailRow & { id: string };
-
-function newDetailRow(): ProjectDetailRowState {
-  return { id: crypto.randomUUID(), label: "", value: "" };
-}
-
-function parseAttachments(raw: string | null): AttachmentRow[] {
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-
-    return parsed.flatMap((row: unknown) => {
-      if (!row || typeof row !== "object") return [];
-      const r = row as Record<string, unknown>;
-      const id =
-        typeof r.id === "string" && r.id.trim().length > 0
-          ? r.id
-          : crypto.randomUUID();
-      const name = typeof r.name === "string" ? r.name : "";
-      const status: AttachmentRow["status"] = r.status === "na" ? "na" : "attached";
-
-      const storedFileName =
-        typeof r.storedFileName === "string" ? r.storedFileName : undefined;
-      const storedFileType =
-        typeof r.storedFileType === "string" ? r.storedFileType : undefined;
-      const storedFileSize =
-        typeof r.storedFileSize === "number" ? r.storedFileSize : undefined;
-      const storedFileLastModified =
-        typeof r.storedFileLastModified === "number"
-          ? r.storedFileLastModified
-          : undefined;
-
-      return [
-        {
-          id,
-          name,
-          status,
-          storedFileName,
-          storedFileType,
-          storedFileSize,
-          storedFileLastModified,
-          hideHeading: r.hideHeading === true,
-          remarks: typeof r.remarks === "string" ? r.remarks : undefined,
-        } satisfies AttachmentRow,
-      ];
-    });
-  } catch {
-    return [];
-  }
-}
-
-function parseProjectDetails(raw: string | null): ProjectDetailRowState[] {
-  if (!raw) return [newDetailRow()];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [newDetailRow()];
-
-    const rows = parsed.flatMap((row: unknown) => {
-      if (!row || typeof row !== "object") return [];
-      const r = row as Record<string, unknown>;
-      const id =
-        typeof r.id === "string" && r.id.trim().length > 0
-          ? r.id
-          : crypto.randomUUID();
-      const label = typeof r.label === "string" ? r.label : "";
-      const value = typeof r.value === "string" ? r.value : "";
-      return [{ id, label, value } satisfies ProjectDetailRowState];
-    });
-
-    return rows.length > 0 ? rows : [newDetailRow()];
-  } catch {
-    return [newDetailRow()];
-  }
-}
-
-function parseCustomIndexMeta(raw: string | null): CustomIndexMeta | null {
-  if (!raw) return null;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return null;
-    const r = parsed as Record<string, unknown>;
-    if (typeof r.name !== "string" || typeof r.size !== "number") return null;
-    return {
-      name: r.name,
-      size: r.size,
-      lastModified: typeof r.lastModified === "number" ? r.lastModified : 0,
-    };
-  } catch {
-    return null;
-  }
-}
+import {
+  ATTACHMENTS_STORAGE_KEY,
+  CUSTOM_INDEX_STORAGE_KEY,
+  PROJECT_DETAILS_STORAGE_KEY,
+  newDetailRow,
+  parseAttachments,
+  parseCustomIndexMeta,
+  parseProjectDetails,
+  type CustomIndexMeta,
+  type ProjectDetailRowState,
+} from "../lib/submittalPersistence";
 
 export default function SubmittalMakerPage() {
   return (
@@ -427,13 +336,21 @@ function SubmittalMakerInner() {
 
     // Cover/index/heading edits live in the staged full preview PDF. Regenerating
     // would drop them — download what the live preview is showing instead.
-    if (previewRef.current?.hasStagedEdits()) {
+    // Desktop same-window edit remounts this page, so also honor the sessionStorage
+    // flag when the in-memory stagedEditsRef was lost.
+    if (
+      previewRef.current?.hasStagedEdits() ||
+      hasStagedPreviewEditFlag()
+    ) {
       const staged =
-        (await getFile(PREVIEW_EDIT_FILE_ID)) ?? previewRef.current.getCurrentFile();
-      if (staged && isPdfFile(staged)) {
-        return new File([staged], downloadName, {
+        (await getFileRetry(PREVIEW_EDIT_FILE_ID)) ??
+        previewRef.current?.getCurrentFile() ??
+        null;
+      if (staged) {
+        const normalized = asPdfFile(staged);
+        return new File([normalized], downloadName, {
           type: "application/pdf",
-          lastModified: staged.lastModified || Date.now(),
+          lastModified: normalized.lastModified || Date.now(),
         });
       }
     }

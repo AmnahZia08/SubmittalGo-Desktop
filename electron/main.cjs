@@ -32,6 +32,28 @@ function createWindow() {
     mainWindow = null;
   });
 
+  // Match web SubmittalGo: pdf-edit opens via window.open so the parent page
+  // stays mounted (stagedEditsRef + BroadcastChannel). Handle that in-app.
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    const child = new BrowserWindow({
+      width: 1280,
+      height: 900,
+      minWidth: 900,
+      minHeight: 640,
+      title: "Edit PDF — Submittal Go",
+      parent: mainWindow ?? undefined,
+      webPreferences: {
+        preload: path.join(__dirname, "preload.cjs"),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+        // Share default session with parent so IndexedDB + BroadcastChannel work.
+      },
+    });
+    void child.loadURL(url);
+    return { action: "deny" };
+  });
+
   if (isDev) {
     void mainWindow.loadURL(DEV_URL);
     // mainWindow.webContents.openDevTools({ mode: "detach" });

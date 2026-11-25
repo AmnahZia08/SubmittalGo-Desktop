@@ -25,6 +25,11 @@ export type ImageAsset = {
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
+/** Test helper: drop the cached connection after IndexedDB.deleteDatabase. */
+export function resetImageAssetsForTests() {
+  dbPromise = null;
+}
+
 function openDb(): Promise<IDBDatabase> {
   if (typeof indexedDB === "undefined") {
     return Promise.reject(new Error("IndexedDB is not available in this browser."));

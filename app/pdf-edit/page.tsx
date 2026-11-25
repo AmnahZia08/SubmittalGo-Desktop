@@ -33,7 +33,11 @@ import {
   overlayFromTextHit,
   type PdfTextHit,
 } from "../lib/pdf/pdfTextHits";
-import { notifyPdfEditSaved } from "../lib/pdf/pdfEditNav";
+import {
+  markStagedPreviewEdit,
+  notifyPdfEditSaved,
+  PREVIEW_EDIT_FILE_ID,
+} from "../lib/pdf/pdfEditNav";
 
 const PREVIEW_WIDTH = 520;
 const FONT_SIZES = [10, 12, 14, 16, 18, 24, 32];
@@ -732,6 +736,9 @@ function PdfEditInner() {
         toSave,
       );
       await putFile(fileId, edited);
+      // Desktop remounts the parent via same-window navigation — persist a flag so
+      // Generate/Custom still prefer this staged PDF after BroadcastChannel is gone.
+      if (fileId === PREVIEW_EDIT_FILE_ID) markStagedPreviewEdit();
       notifyPdfEditSaved(fileId, nodeId || undefined);
 
       if (stillOverLimit) {

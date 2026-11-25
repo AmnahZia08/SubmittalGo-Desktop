@@ -21,10 +21,12 @@ import {
   type AttachmentRow,
   type ProjectDetailRow,
 } from "../lib/pdf/generateSubmittalPdf";
-import { getPdfPageCount } from "../lib/pdf/pdfFiles";
+import { asPdfFile, getPdfPageCount } from "../lib/pdf/pdfFiles";
 import {
   openPdfEditTab,
+  clearStagedPreviewEdit,
   CUSTOM_INDEX_FILE_ID,
+  markStagedPreviewEdit,
   PREVIEW_EDIT_FILE_ID,
   subscribePdfEditSaved,
 } from "../lib/pdf/pdfEditNav";
@@ -209,7 +211,8 @@ export const SubmittalLivePreview = forwardRef<
     if (!edited) return;
     requestIdRef.current += 1;
     stagedEditsRef.current = true;
-    setFile(edited);
+    markStagedPreviewEdit();
+    setFile(asPdfFile(edited));
     setPageCount(0);
     setStatus("ready");
     try {
@@ -239,6 +242,7 @@ export const SubmittalLivePreview = forwardRef<
 
     // Inputs changed — staged full-preview edits are no longer authoritative.
     stagedEditsRef.current = false;
+    clearStagedPreviewEdit();
     const requestId = ++requestIdRef.current;
 
     const timer = window.setTimeout(() => {
@@ -335,7 +339,7 @@ export const SubmittalLivePreview = forwardRef<
 
     const current = fileRef.current;
     if (!current) return;
-    await putFile(PREVIEW_EDIT_FILE_ID, current);
+    await putFile(PREVIEW_EDIT_FILE_ID, asPdfFile(current));
     openPdfEditTab({
       fileId: PREVIEW_EDIT_FILE_ID,
       returnTo: "/submittal-go",

@@ -1,0 +1,26 @@
+import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+
+describe("electron preload bridge contract", () => {
+  it("exposes the desktop API surface expected by app/lib/desktop/bridge.ts", () => {
+    const preload = fs.readFileSync(
+      path.resolve(__dirname, "../../electron/preload.cjs"),
+      "utf8",
+    );
+    for (const method of [
+      "isDesktop",
+      "getUserDataPath",
+      "openPdf",
+      "savePdf",
+      "listSystemFonts",
+      "readFontFile",
+      "openFont",
+      "openExternal",
+      "showItemInFolder",
+    ]) {
+      expect(preload).toContain(method);
+    }
+    expect(preload).toContain("submittalDesktop");
+  });
+});

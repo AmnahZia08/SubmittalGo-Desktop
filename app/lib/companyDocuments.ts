@@ -28,6 +28,11 @@ type CompanyDocumentRecord = CompanyDocument & {
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
+/** Test helper: drop the cached connection after IndexedDB.deleteDatabase. */
+export function resetCompanyDocumentsForTests() {
+  dbPromise = null;
+}
+
 function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
@@ -101,9 +106,10 @@ function toMeta(record: CompanyDocumentRecord): CompanyDocument {
   };
 }
 
-export function isPdfFile(file: File): boolean {
+export function isPdfFile(file: File | Blob): boolean {
   if (file.type === "application/pdf") return true;
-  return file.name.toLowerCase().endsWith(".pdf");
+  const name = "name" in file && typeof file.name === "string" ? file.name : "";
+  return name.toLowerCase().endsWith(".pdf");
 }
 
 export function isWithinCompanyDocumentSizeLimit(file: File): boolean {

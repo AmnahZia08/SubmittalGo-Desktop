@@ -4,6 +4,11 @@ const STORE_NAME = "files";
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
+/** Test helper: drop the cached connection after IndexedDB.deleteDatabase. */
+export function resetFileStoreForTests() {
+  dbPromise = null;
+}
+
 function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
