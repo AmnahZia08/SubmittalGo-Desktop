@@ -12,6 +12,8 @@
     "start": "next start -p 3010",
     "lint": "eslint",
     "electron": "electron .",
+    "postinstall": "node scripts/patch-electron-icon.cjs",
+    "patch:icon": "node scripts/patch-electron-icon.cjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage"

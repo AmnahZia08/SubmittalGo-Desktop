@@ -2,9 +2,10 @@
  * Electron main process.
  * Loads the Next.js Submittal Go UI and exposes native desktop APIs for PDF editing.
  */
-const { app, BrowserWindow, ipcMain, dialog, shell } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, shell, nativeImage } = require("electron");
 const path = require("path");
 const fs = require("fs/promises");
+const fsSync = require("fs");
 const { pathToFileURL } = require("url");
 
 const isDev = !app.isPackaged;
@@ -13,13 +14,34 @@ const DEV_URL = process.env.SUBMITTAL_DESKTOP_URL || "http://localhost:3010";
 /** @type {BrowserWindow | null} */
 let mainWindow = null;
 
+const ICON_PNG = path.join(__dirname, "assets", "icon.png");
+const ICON_ICNS = path.join(__dirname, "assets", "icon.icns");
+
+function resolveWindowIconPath() {
+  // BrowserWindow.icon is mainly used on Windows/Linux; keep a path anyway.
+  if (fsSync.existsSync(ICON_ICNS)) return ICON_ICNS;
+  if (fsSync.existsSync(ICON_PNG)) return ICON_PNG;
+  return undefined;
+}
+
+/** macOS dock needs a NativeImage (PNG is more reliable than ICNS here). */
+function applyDockIcon() {
+  if (process.platform !== "darwin" || !app.dock) return;
+  if (!fsSync.existsSync(ICON_PNG)) return;
+  const image = nativeImage.createFromPath(ICON_PNG);
+  if (image.isEmpty()) return;
+  app.dock.setIcon(image);
+}
+
 function createWindow() {
+  const icon = resolveWindowIconPath();
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 960,
     minWidth: 1100,
     minHeight: 700,
-    title: "Submittal Go Desktop",
+    title: "Submittal Go",
+    ...(icon ? { icon } : {}),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -41,8 +63,14 @@ function createWindow() {
   }
 }
 
+// Show as "Submittal Go" in the menu bar while unpackaged.
+app.setName("Submittal Go");
+
 app.whenReady().then(() => {
+  applyDockIcon();
   createWindow();
+  // Re-apply after the window exists — macOS sometimes resets to Electron.app's icon.
+  applyDockIcon();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
