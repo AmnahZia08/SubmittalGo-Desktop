@@ -26,6 +26,7 @@ import {
   openPdfEditTab,
   clearStagedPreviewEdit,
   CUSTOM_INDEX_FILE_ID,
+  hasStagedPreviewEditFlag,
   markStagedPreviewEdit,
   PREVIEW_EDIT_FILE_ID,
   subscribePdfEditSaved,
@@ -206,12 +207,14 @@ export const SubmittalLivePreview = forwardRef<
     void ensurePdfWorker();
   }, []);
 
-  async function applyEditedPreview() {
+  async function applyEditedPreview(inputKey?: string) {
     const edited = await getFileRetry(PREVIEW_EDIT_FILE_ID);
-    if (!edited) return;
-    requestIdRef.current += 1;
+    if (!edited) return false;
     stagedEditsRef.current = true;
     markStagedPreviewEdit();
+    lastInputKeyRef.current =
+      inputKey ??
+      previewInputKey(projectDetails, attachments, revisionKey, useCustomIndex);
     setFile(asPdfFile(edited));
     setPageCount(0);
     setStatus("ready");
@@ -220,30 +223,82 @@ export const SubmittalLivePreview = forwardRef<
     } catch {
       // Keep the edited PDF even if targets fail to rebuild.
     }
+    return true;
   }
 
   useEffect(() => {
     return subscribePdfEditSaved((msg) => {
       if (msg.fileId !== PREVIEW_EDIT_FILE_ID) return;
+      // Cancel in-flight regenerate, then show staged PDF.
+      requestIdRef.current += 1;
       void applyEditedPreview();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attachments, useCustomIndex]);
 
   useEffect(() => {
-    if (!previewEditTick) return;
-    void applyEditedPreview();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [previewEditTick]);
-
-  useEffect(() => {
     const inputKey = previewInputKey(projectDetails, attachments, revisionKey, useCustomIndex);
     if (inputKey === lastInputKeyRef.current && fileRef.current) return;
 
-    // Inputs changed — staged full-preview edits are no longer authoritative.
+    const requestId = ++requestIdRef.current;
+    // True when form data actually changed after we already had a preview.
+    const inputsChanged =
+      lastInputKeyRef.current !== "" && lastInputKeyRef.current !== inputKey;
+    // Same-window return: remount with ?edited= tick and/or session flag.
+    const preferStaged =
+      !inputsChanged &&
+      (previewEditTick > 0 || hasStagedPreviewEditFlag());
+
+    if (preferStaged) {
+      setStatus("loading");
+      void (async () => {
+        const ok = await applyEditedPreview(inputKey);
+        if (requestId !== requestIdRef.current) return;
+        if (ok) return;
+
+        stagedEditsRef.current = false;
+        clearStagedPreviewEdit();
+        try {
+          const customIndexFile = useCustomIndex
+            ? await getFile(CUSTOM_INDEX_FILE_ID)
+            : null;
+          const [bytes, targets] = await Promise.all([
+            generateSubmittalPdf({
+              projectDetails,
+              attachments,
+              customIndexFile,
+            }),
+            buildPageEditTargets(attachments, useCustomIndex),
+          ]);
+          if (requestId !== requestIdRef.current) return;
+          const buf = bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength,
+          ) as ArrayBuffer;
+          lastInputKeyRef.current = inputKey;
+          setFile(
+            new File([buf], "submittal-preview.pdf", {
+              type: "application/pdf",
+              lastModified: Date.now(),
+            }),
+          );
+          setPageCount(0);
+          setPageTargets(targets);
+          setStatus("ready");
+        } catch {
+          if (requestId !== requestIdRef.current) return;
+          setFile(null);
+          setPageCount(0);
+          setPageTargets([]);
+          setStatus("error");
+        }
+      })();
+      return;
+    }
+
+    // Inputs changed (or first load with no staged edits) — regenerate.
     stagedEditsRef.current = false;
     clearStagedPreviewEdit();
-    const requestId = ++requestIdRef.current;
 
     const timer = window.setTimeout(() => {
       setStatus("loading");
@@ -291,7 +346,8 @@ export const SubmittalLivePreview = forwardRef<
     return () => {
       window.clearTimeout(timer);
     };
-  }, [projectDetails, attachments, revisionKey, useCustomIndex]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectDetails, attachments, revisionKey, useCustomIndex, previewEditTick]);
 
   const scrollToSection = useCallback((sectionId: string) => {
     pendingSectionRef.current = sectionId;

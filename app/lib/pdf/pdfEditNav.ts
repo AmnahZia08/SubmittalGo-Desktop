@@ -7,8 +7,9 @@ export const PREVIEW_EDIT_FILE_ID = "sm-live-preview-edit";
 export const CUSTOM_INDEX_FILE_ID = "sm-custom-index";
 
 /**
- * sessionStorage backup when the edit window notifies after a rare remount.
- * Primary path matches web: window.open keeps the parent mounted with stagedEditsRef.
+ * sessionStorage flag: full-preview edits were saved to PREVIEW_EDIT_FILE_ID.
+ * Required for same-window edit — the submittal page remounts and loses stagedEditsRef.
+ * Cleared only when project/attachment inputs change.
  */
 export const STAGED_PREVIEW_FLAG_KEY = "sm_staged_preview_v1";
 
@@ -55,15 +56,9 @@ export function openPdfEditTab(opts: {
   if (opts.name) params.set("name", opts.name);
   if (opts.nodeId) params.set("nodeId", opts.nodeId);
   if (opts.page != null && opts.page > 0) params.set("page", String(opts.page));
-  // Match web: open a separate window so the submittal page stays mounted.
-  // stagedEditsRef + BroadcastChannel only work while the parent is alive.
-  // Electron intercepts this via setWindowOpenHandler (in-app child window).
-  const url = `/pdf-edit?${params.toString()}`;
-  const opened = window.open(url, "_blank");
-  if (!opened) {
-    // Popup blocked — last resort same-window navigation.
-    window.location.assign(url);
-  }
+  // Same window — desktop should not spawn a second Electron/browser window.
+  // Staged edits survive via IndexedDB + STAGED_PREVIEW_FLAG_KEY + ?edited=.
+  window.location.assign(`/pdf-edit?${params.toString()}`);
 }
 
 export function notifyPdfEditSaved(fileId: string, nodeId?: string) {

@@ -27,6 +27,7 @@ describe("desktop bridge", () => {
       openFont: vi.fn(),
       openExternal: vi.fn(),
       showItemInFolder: vi.fn(),
+      closeWindow: vi.fn(),
     };
     window.submittalDesktop = api;
     expect(getDesktopApi()).toBe(api);

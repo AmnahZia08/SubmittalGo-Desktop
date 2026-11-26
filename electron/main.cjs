@@ -32,28 +32,6 @@ function createWindow() {
     mainWindow = null;
   });
 
-  // Match web SubmittalGo: pdf-edit opens via window.open so the parent page
-  // stays mounted (stagedEditsRef + BroadcastChannel). Handle that in-app.
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    const child = new BrowserWindow({
-      width: 1280,
-      height: 900,
-      minWidth: 900,
-      minHeight: 640,
-      title: "Edit PDF — Submittal Go",
-      parent: mainWindow ?? undefined,
-      webPreferences: {
-        preload: path.join(__dirname, "preload.cjs"),
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: false,
-        // Share default session with parent so IndexedDB + BroadcastChannel work.
-      },
-    });
-    void child.loadURL(url);
-    return { action: "deny" };
-  });
-
   if (isDev) {
     void mainWindow.loadURL(DEV_URL);
     // mainWindow.webContents.openDevTools({ mode: "detach" });
@@ -186,6 +164,14 @@ ipcMain.handle("desktop:showItemInFolder", async (_event, filePath) => {
     return { ok: true };
   }
   return { ok: false };
+});
+
+/** Close the sender window when it is a child edit window (not the main app). */
+ipcMain.handle("desktop:closeWindow", (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || win === mainWindow) return { ok: false };
+  win.close();
+  return { ok: true };
 });
 
 // Silence unused import in some Electron versions

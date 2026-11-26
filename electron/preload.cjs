@@ -14,4 +14,5 @@ contextBridge.exposeInMainWorld("submittalDesktop", {
   openExternal: (url) => ipcRenderer.invoke("desktop:openExternal", url),
   showItemInFolder: (filePath) =>
     ipcRenderer.invoke("desktop:showItemInFolder", filePath),
+  closeWindow: () => ipcRenderer.invoke("desktop:closeWindow"),
 });

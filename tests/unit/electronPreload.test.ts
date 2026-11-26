@@ -18,6 +18,7 @@ describe("electron preload bridge contract", () => {
       "openFont",
       "openExternal",
       "showItemInFolder",
+      "closeWindow",
     ]) {
       expect(preload).toContain(method);
     }

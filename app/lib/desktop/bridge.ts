@@ -29,6 +29,8 @@ export type DesktopApi = {
   }>;
   openExternal: (url: string) => Promise<{ ok: boolean }>;
   showItemInFolder: (filePath: string) => Promise<{ ok: boolean }>;
+  /** Closes this BrowserWindow when it is a child edit window. */
+  closeWindow: () => Promise<{ ok: boolean }>;
 };
 
 declare global {

@@ -22,7 +22,7 @@ describe("pdfEditNav constants", () => {
 });
 
 describe("staged preview session flag", () => {
-  it("marks and clears the desktop remount flag", () => {
+  it("marks and clears the same-window remount flag", () => {
     clearStagedPreviewEdit();
     expect(hasStagedPreviewEditFlag()).toBe(false);
     markStagedPreviewEdit();
@@ -34,9 +34,13 @@ describe("staged preview session flag", () => {
 });
 
 describe("openPdfEditTab", () => {
-  it("opens a new window with query params (matches web — parent stays mounted)", () => {
-    const open = vi.fn(() => ({ closed: false }));
-    vi.stubGlobal("open", open);
+  it("navigates in the same window with query params", () => {
+    const assign = vi.fn();
+    vi.stubGlobal("location", {
+      ...window.location,
+      assign,
+      origin: "http://localhost:3010",
+    });
 
     openPdfEditTab({
       fileId: "att-9",
@@ -46,10 +50,9 @@ describe("openPdfEditTab", () => {
       page: 3,
     });
 
-    expect(open).toHaveBeenCalledTimes(1);
-    const url = String(open.mock.calls[0]![0]);
+    expect(assign).toHaveBeenCalledTimes(1);
+    const url = String(assign.mock.calls[0]![0]);
     expect(url.startsWith("/pdf-edit?")).toBe(true);
-    expect(open.mock.calls[0]![1]).toBe("_blank");
     const params = new URLSearchParams(url.slice("/pdf-edit?".length));
     expect(params.get("fileId")).toBe("att-9");
     expect(params.get("returnTo")).toBe("/submittal-go");
@@ -58,21 +61,12 @@ describe("openPdfEditTab", () => {
     expect(params.get("page")).toBe("3");
   });
 
-  it("falls back to same-window navigation when popups are blocked", () => {
-    const assign = vi.fn();
-    vi.stubGlobal("open", vi.fn(() => null));
-    vi.stubGlobal("location", { ...window.location, assign });
-    openPdfEditTab({ fileId: "f", returnTo: "/" });
-    expect(assign).toHaveBeenCalled();
-    expect(String(assign.mock.calls[0]![0])).toContain("/pdf-edit?");
-  });
-
   it("omits optional params and ignores non-positive page", () => {
-    const open = vi.fn(() => ({ closed: false }));
-    vi.stubGlobal("open", open);
+    const assign = vi.fn();
+    vi.stubGlobal("location", { ...window.location, assign });
     openPdfEditTab({ fileId: "f", returnTo: "/", page: 0 });
     const params = new URLSearchParams(
-      String(open.mock.calls[0]![0]).slice("/pdf-edit?".length),
+      String(assign.mock.calls[0]![0]).slice("/pdf-edit?".length),
     );
     expect(params.get("page")).toBeNull();
     expect(params.get("name")).toBeNull();

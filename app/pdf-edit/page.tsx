@@ -748,16 +748,6 @@ function PdfEditInner() {
         );
       }
 
-      const openedByScript = Boolean(window.opener);
-      if (openedByScript) {
-        try {
-          window.opener?.focus();
-        } catch {
-          // ignore
-        }
-        window.close();
-      }
-
       const params = new URLSearchParams();
       params.set("edited", fileId);
       if (nodeId) params.set("nodeId", nodeId);
