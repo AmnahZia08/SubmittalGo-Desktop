@@ -38,6 +38,11 @@ import {
   notifyPdfEditSaved,
   PREVIEW_EDIT_FILE_ID,
 } from "../lib/pdf/pdfEditNav";
+import {
+  mergePreviewOverlayLayer,
+  overlaysToRoleItems,
+  readStashedPreviewPageTargets,
+} from "../lib/pdf/previewOverlayLayer";
 
 const PREVIEW_WIDTH = 520;
 const FONT_SIZES = [10, 12, 14, 16, 18, 24, 32];
@@ -738,7 +743,15 @@ function PdfEditInner() {
       await putFile(fileId, edited);
       // Desktop remounts the parent via same-window navigation — persist a flag so
       // Generate/Custom still prefer this staged PDF after BroadcastChannel is gone.
-      if (fileId === PREVIEW_EDIT_FILE_ID) markStagedPreviewEdit();
+      if (fileId === PREVIEW_EDIT_FILE_ID) {
+        markStagedPreviewEdit();
+        // Persist overlays by page role so form/attachment changes can re-apply them
+        // after the live preview regenerates.
+        const stashed = readStashedPreviewPageTargets();
+        const maxPage = Math.max(0, ...toSave.map((o) => o.page));
+        const targets = Array.from({ length: maxPage }, (_, i) => stashed[i] ?? {});
+        mergePreviewOverlayLayer(overlaysToRoleItems(toSave, targets));
+      }
       notifyPdfEditSaved(fileId, nodeId || undefined);
 
       if (stillOverLimit) {

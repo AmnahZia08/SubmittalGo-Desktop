@@ -31,6 +31,12 @@ import {
   PREVIEW_EDIT_FILE_ID,
   subscribePdfEditSaved,
 } from "../lib/pdf/pdfEditNav";
+import {
+  loadPreviewOverlayLayer,
+  remapRoleOverlaysToPages,
+  stashPreviewPageTargets,
+} from "../lib/pdf/previewOverlayLayer";
+import { applyTextOverlaysToPdf } from "../lib/pdf/textOverlays";
 
 const DEBOUNCE_MS = 600;
 
@@ -163,6 +169,45 @@ async function buildPageEditTargets(
   return targets;
 }
 
+async function buildFreshPreviewPdf(
+  projectDetails: ProjectDetailRow[],
+  attachments: AttachmentRow[],
+  useCustomIndex: boolean,
+): Promise<{ file: File; targets: PageEditTarget[]; hasLayerEdits: boolean }> {
+  const customIndexFile = useCustomIndex
+    ? await getFile(CUSTOM_INDEX_FILE_ID)
+    : null;
+  const [bytes, targets] = await Promise.all([
+    generateSubmittalPdf({
+      projectDetails,
+      attachments,
+      customIndexFile,
+    }),
+    buildPageEditTargets(attachments, useCustomIndex),
+  ]);
+  const buf = bytes.buffer.slice(
+    bytes.byteOffset,
+    bytes.byteOffset + bytes.byteLength,
+  ) as ArrayBuffer;
+  let nextFile = new File([buf], "submittal-preview.pdf", {
+    type: "application/pdf",
+    lastModified: Date.now(),
+  });
+
+  const layer = loadPreviewOverlayLayer();
+  const remapped = remapRoleOverlaysToPages(layer.items, targets);
+  let hasLayerEdits = false;
+  if (remapped.length > 0) {
+    const applied = await applyTextOverlaysToPdf(nextFile, remapped);
+    nextFile = applied.file;
+    hasLayerEdits = true;
+    await putFile(PREVIEW_EDIT_FILE_ID, asPdfFile(nextFile));
+    markStagedPreviewEdit();
+  }
+
+  return { file: nextFile, targets, hasLayerEdits };
+}
+
 /**
  * Debounced live preview of the generated submittal PDF, rendered page-by-page.
  * Only pages near the viewport mount a pdf.js canvas.
@@ -245,6 +290,7 @@ export const SubmittalLivePreview = forwardRef<
     const inputsChanged =
       lastInputKeyRef.current !== "" && lastInputKeyRef.current !== inputKey;
     // Same-window return: remount with ?edited= tick and/or session flag.
+    // Prefer the burned staged PDF only when the form inputs did not change.
     const preferStaged =
       !inputsChanged &&
       (previewEditTick > 0 || hasStagedPreviewEditFlag());
@@ -256,32 +302,17 @@ export const SubmittalLivePreview = forwardRef<
         if (requestId !== requestIdRef.current) return;
         if (ok) return;
 
-        stagedEditsRef.current = false;
-        clearStagedPreviewEdit();
         try {
-          const customIndexFile = useCustomIndex
-            ? await getFile(CUSTOM_INDEX_FILE_ID)
-            : null;
-          const [bytes, targets] = await Promise.all([
-            generateSubmittalPdf({
-              projectDetails,
-              attachments,
-              customIndexFile,
-            }),
-            buildPageEditTargets(attachments, useCustomIndex),
-          ]);
-          if (requestId !== requestIdRef.current) return;
-          const buf = bytes.buffer.slice(
-            bytes.byteOffset,
-            bytes.byteOffset + bytes.byteLength,
-          ) as ArrayBuffer;
-          lastInputKeyRef.current = inputKey;
-          setFile(
-            new File([buf], "submittal-preview.pdf", {
-              type: "application/pdf",
-              lastModified: Date.now(),
-            }),
+          const { file, targets, hasLayerEdits } = await buildFreshPreviewPdf(
+            projectDetails,
+            attachments,
+            useCustomIndex,
           );
+          if (requestId !== requestIdRef.current) return;
+          lastInputKeyRef.current = inputKey;
+          stagedEditsRef.current = hasLayerEdits;
+          if (!hasLayerEdits) clearStagedPreviewEdit();
+          setFile(file);
           setPageCount(0);
           setPageTargets(targets);
           setStatus("ready");
@@ -296,40 +327,23 @@ export const SubmittalLivePreview = forwardRef<
       return;
     }
 
-    // Inputs changed (or first load with no staged edits) — regenerate.
-    stagedEditsRef.current = false;
-    clearStagedPreviewEdit();
-
+    // Inputs changed (or first load) — regenerate from form data, then re-apply
+    // any saved generated-page overlays (stamps / text / signatures).
     const timer = window.setTimeout(() => {
       setStatus("loading");
       void (async () => {
         try {
-          const customIndexFile = useCustomIndex
-            ? await getFile(CUSTOM_INDEX_FILE_ID)
-            : null;
-          const [bytes, targets] = await Promise.all([
-            generateSubmittalPdf({
-              projectDetails,
-              attachments,
-              customIndexFile,
-            }),
-            buildPageEditTargets(attachments, useCustomIndex),
-          ]);
-          if (requestId !== requestIdRef.current) return;
-
-          const buf = bytes.buffer.slice(
-            bytes.byteOffset,
-            bytes.byteOffset + bytes.byteLength,
-          ) as ArrayBuffer;
-          const nextFile = new File([buf], "submittal-preview.pdf", {
-            type: "application/pdf",
-            lastModified: Date.now(),
-          });
-
+          const { file, targets, hasLayerEdits } = await buildFreshPreviewPdf(
+            projectDetails,
+            attachments,
+            useCustomIndex,
+          );
           if (requestId !== requestIdRef.current) return;
 
           lastInputKeyRef.current = inputKey;
-          setFile(nextFile);
+          stagedEditsRef.current = hasLayerEdits;
+          if (!hasLayerEdits) clearStagedPreviewEdit();
+          setFile(file);
           setPageCount(0);
           setPageTargets(targets);
           setStatus("ready");
@@ -396,6 +410,8 @@ export const SubmittalLivePreview = forwardRef<
     const current = fileRef.current;
     if (!current) return;
     await putFile(PREVIEW_EDIT_FILE_ID, asPdfFile(current));
+    // So pdf-edit can map overlays onto stable page roles on save.
+    stashPreviewPageTargets(pageTargets);
     openPdfEditTab({
       fileId: PREVIEW_EDIT_FILE_ID,
       returnTo: "/submittal-go",

@@ -1,0 +1,64 @@
+appId: com.submittalgo.desktop
+productName: Submittal Go
+copyright: Copyright © Submittal Go
+
+directories:
+  output: release
+  buildResources: electron/assets
+
+files:
+  - electron/**/*
+  - package.json
+  - "!**/*.{md,map}"
+  - "!tests/**"
+  - "!app/**"
+  - "!scripts/**"
+  - "!.next/**"
+  - "!release/**"
+  - "!data/**"
+
+# Nested under electron-pack so top-level node_modules is not stripped by electron-builder.
+extraResources:
+  - from: .next/electron-pack
+    to: .
+    filter:
+      - "**/*"
+
+mac:
+  category: public.app-category.productivity
+  icon: electron/assets/icon.icns
+  target:
+    - dmg
+    - zip
+  hardenedRuntime: true
+  gatekeeperAssess: false
+
+dmg:
+  contents:
+    - x: 130
+      y: 220
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications
+
+win:
+  icon: electron/assets/icon.ico
+  target:
+    - nsis
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  artifactName: ${productName}-Setup-${version}.${ext}
+
+linux:
+  icon: electron/assets/icon.png
+  category: Office
+  target:
+    - AppImage
+
+publish:
+  - provider: github
+    owner: AmnahZia08
+    repo: SubmittalGo-Desktop

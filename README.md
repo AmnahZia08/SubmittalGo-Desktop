@@ -22,7 +22,7 @@ cp .env.example .env
 npm install
 ```
 
-## Run
+## Run (development)
 
 ```bash
 npm run dev
@@ -47,6 +47,50 @@ npm run dev:web
 | `app/pdf-edit/page.tsx` | PDF editor (desktop-enhanced) |
 | IndexedDB company docs | User-added PDFs (survive app updates) |
 
-## Packaging (later)
+## Packaging (local)
 
-Production packaging (electron-builder + Next standalone) is not configured yet. Day-to-day use is `npm run dev` or `npm run build && npm start` with `npm run electron` against the local server.
+Build the Next standalone server, then create installers with electron-builder:
+
+```bash
+# macOS .dmg + .zip (run on a Mac)
+npm run dist:mac
+
+# Windows .exe installer (run on Windows, or in CI)
+npm run icons:win   # once, creates electron/assets/icon.ico
+npm run dist:win
+
+# Unpackaged app folder (faster smoke test)
+npm run dist:dir
+```
+
+Installers land in the `release/` folder.
+
+To try production mode without packaging:
+
+```bash
+npm run build:next
+npm run electron:prod
+```
+
+## Release via GitHub
+
+1. Commit your changes and push to GitHub.
+2. Create and push a version tag:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+3. GitHub Actions (`.github/workflows/release.yml`) will:
+   - Build the **macOS** installer on a Mac runner
+   - Build the **Windows** installer on a Windows runner
+   - Attach both files to a new **GitHub Release** for that tag
+
+4. Open **https://github.com/AmnahZia08/SubmittalGo-Desktop/releases** and download the installers.
+
+### Notes for beginners
+
+- You need a tag like `v0.1.0` — that is what triggers the release build.
+- Mac/Windows builds run in the cloud; you do not need a Windows PC to ship a Windows installer.
+- Unsigned builds may show Gatekeeper (Mac) or SmartScreen (Windows) warnings. Friends can still open them; public distribution usually needs paid code-signing certificates later.

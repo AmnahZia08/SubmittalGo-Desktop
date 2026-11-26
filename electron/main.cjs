@@ -1,18 +1,35 @@
 /**
  * Electron main process.
  * Loads the Next.js Submittal Go UI and exposes native desktop APIs for PDF editing.
+ *
+ * Dev: loads http://localhost:3010 (Next `next dev`).
+ * Packaged / production: runs Next standalone via utilityProcess (no extra Dock icon).
  */
-const { app, BrowserWindow, ipcMain, dialog, shell, nativeImage } = require("electron");
+const {
+  app,
+  BrowserWindow,
+  ipcMain,
+  dialog,
+  shell,
+  nativeImage,
+  utilityProcess,
+} = require("electron");
 const path = require("path");
 const fs = require("fs/promises");
 const fsSync = require("fs");
+const http = require("http");
+const net = require("net");
 const { pathToFileURL } = require("url");
 
-const isDev = !app.isPackaged;
+const isDev = !app.isPackaged && process.env.SUBMITTAL_DESKTOP_PROD !== "1";
 const DEV_URL = process.env.SUBMITTAL_DESKTOP_URL || "http://localhost:3010";
 
 /** @type {BrowserWindow | null} */
 let mainWindow = null;
+/** @type {Electron.UtilityProcess | null} */
+let nextServerProcess = null;
+/** @type {string | null} */
+let productionUrl = null;
 
 const ICON_PNG = path.join(__dirname, "assets", "icon.png");
 const ICON_ICNS = path.join(__dirname, "assets", "icon.icns");
@@ -33,7 +50,126 @@ function applyDockIcon() {
   app.dock.setIcon(image);
 }
 
-function createWindow() {
+function getStandaloneRoot() {
+  if (app.isPackaged) {
+    // See scripts/prepare-standalone.cjs — nested under electron-pack so node_modules survives.
+    return path.join(process.resourcesPath, "standalone");
+  }
+  return path.join(__dirname, "..", ".next", "standalone");
+}
+
+/** Fixed port so IndexedDB/localStorage keep a stable origin across launches. */
+const PROD_HOST = "127.0.0.1";
+const PROD_PORT = 3010;
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.listen(0, PROD_HOST, () => {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      server.close((err) => {
+        if (err) reject(err);
+        else resolve(port);
+      });
+    });
+    server.on("error", reject);
+  });
+}
+
+/** Prefer a stable port; fall back to an ephemeral one if it is busy. */
+function resolveProductionPort() {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once("error", () => {
+      void getFreePort().then(resolve);
+    });
+    server.listen(PROD_PORT, PROD_HOST, () => {
+      server.close((err) => {
+        if (err) void getFreePort().then(resolve);
+        else resolve(PROD_PORT);
+      });
+    });
+  });
+}
+
+function waitForUrl(url, { timeoutMs = 60000, intervalMs = 250 } = {}) {
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const tryOnce = () => {
+      const req = http.get(url, (res) => {
+        res.resume();
+        resolve(undefined);
+      });
+      req.on("error", () => {
+        if (Date.now() - started > timeoutMs) {
+          reject(new Error(`Timed out waiting for Next server at ${url}`));
+          return;
+        }
+        setTimeout(tryOnce, intervalMs);
+      });
+    };
+    tryOnce();
+  });
+}
+
+async function startProductionServer() {
+  const standaloneRoot = getStandaloneRoot();
+  const serverJs = path.join(standaloneRoot, "server.js");
+  if (!fsSync.existsSync(serverJs)) {
+    throw new Error(
+      `Next standalone server not found at ${serverJs}.\n` +
+        "Run `npm run build:next` before launching Electron in production mode."
+    );
+  }
+
+  const port = await resolveProductionPort();
+  const url = `http://${PROD_HOST}:${port}`;
+
+  // utilityProcess keeps the Next server as a hidden helper.
+  // Spawning Electron with ELECTRON_RUN_AS_NODE shows a second Dock tile ("EXEC")
+  // on macOS; quitting that tile kills the server and blanks the window.
+  nextServerProcess = utilityProcess.fork(serverJs, [], {
+    cwd: standaloneRoot,
+    serviceName: "Submittal Go server",
+    stdio: "pipe",
+    env: {
+      ...process.env,
+      NODE_ENV: "production",
+      PORT: String(port),
+      HOSTNAME: PROD_HOST,
+    },
+  });
+
+  nextServerProcess.stdout?.on("data", (chunk) => {
+    const text = String(chunk).trim();
+    if (text) console.log(`[next] ${text}`);
+  });
+  nextServerProcess.stderr?.on("data", (chunk) => {
+    const text = String(chunk).trim();
+    if (text) console.error(`[next] ${text}`);
+  });
+  nextServerProcess.on("exit", (code) => {
+    console.log(`[next] server exited code=${code}`);
+    nextServerProcess = null;
+  });
+
+  await waitForUrl(url);
+  productionUrl = url;
+  return url;
+}
+
+function stopProductionServer() {
+  if (!nextServerProcess) return;
+  try {
+    nextServerProcess.kill();
+  } catch {
+    // ignore
+  }
+  nextServerProcess = null;
+}
+
+function createWindow(loadUrl) {
   const icon = resolveWindowIconPath();
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -54,26 +190,42 @@ function createWindow() {
     mainWindow = null;
   });
 
-  if (isDev) {
-    void mainWindow.loadURL(DEV_URL);
-    // mainWindow.webContents.openDevTools({ mode: "detach" });
-  } else {
-    // Production: Next standalone server should already be running, or load exported URL.
-    void mainWindow.loadURL(DEV_URL);
-  }
+  void mainWindow.loadURL(loadUrl);
 }
 
 // Show as "Submittal Go" in the menu bar while unpackaged.
 app.setName("Submittal Go");
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   applyDockIcon();
-  createWindow();
-  // Re-apply after the window exists — macOS sometimes resets to Electron.app's icon.
+
+  let loadUrl = DEV_URL;
+  if (!isDev) {
+    try {
+      loadUrl = await startProductionServer();
+    } catch (err) {
+      console.error(err);
+      dialog.showErrorBox(
+        "Submittal Go failed to start",
+        err instanceof Error ? err.message : String(err)
+      );
+      app.quit();
+      return;
+    }
+  }
+
+  createWindow(loadUrl);
   applyDockIcon();
+
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow(productionUrl || DEV_URL);
+    }
   });
+});
+
+app.on("before-quit", () => {
+  stopProductionServer();
 });
 
 app.on("window-all-closed", () => {

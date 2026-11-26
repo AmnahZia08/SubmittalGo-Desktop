@@ -9,7 +9,7 @@ export const CUSTOM_INDEX_FILE_ID = "sm-custom-index";
 /**
  * sessionStorage flag: full-preview edits were saved to PREVIEW_EDIT_FILE_ID.
  * Required for same-window edit — the submittal page remounts and loses stagedEditsRef.
- * Cleared only when project/attachment inputs change.
+ * Generated-page overlays also live in previewOverlayLayer and are re-applied after regenerate.
  */
 export const STAGED_PREVIEW_FLAG_KEY = "sm_staged_preview_v1";
 
