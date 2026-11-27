@@ -122,6 +122,8 @@ export function CustomPageStrip<T extends CustomPageStripNode>({
                 }}
               >
                 <VisibleOnScroll
+                  keepMountedOnceVisible
+                  hideDelayMs={800}
                   placeholder={
                     <div
                       className="w-full animate-pulse rounded-[1rem] bg-[var(--sg-accent-soft)]"

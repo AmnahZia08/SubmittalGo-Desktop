@@ -116,6 +116,9 @@ export const CustomSubmittalLivePreview = forwardRef<
             <div className="group relative w-full overflow-hidden rounded-[0.9rem] border border-[var(--sg-line)] bg-white shadow-sm">
               <VisibleOnScroll
                 rootRef={pagesHostRef}
+                // Long enough that drag-reorder IntersectionObserver flickers
+                // do not tear down pdf.js canvases (black thumbs for seconds).
+                hideDelayMs={1200}
                 placeholder={pagePlaceholder}
                 className="flex w-full items-center justify-center"
               >

@@ -7,7 +7,7 @@
  * source of truth for those generated-page overlays and is re-applied after every
  * regenerate.
  */
-import type { TextOverlay } from "./textOverlays";
+import { applyTextOverlaysToPdf, type TextOverlay } from "./textOverlays";
 
 export const PREVIEW_OVERLAY_LAYER_KEY = "sm_preview_overlay_layer_v1";
 export const PREVIEW_PAGE_TARGETS_KEY = "sm_preview_page_targets_v1";
@@ -157,5 +157,25 @@ export function readStashedPreviewPageTargets(): PreviewPageTargetSnapshot[] {
   } catch {
     return [];
   }
+}
+
+/**
+ * Re-apply the stored generated-page overlay layer onto a freshly built PDF.
+ * Used after form/attachment changes so stamps/text survive regenerate.
+ */
+export async function applyStoredOverlayLayerToPdf(
+  file: File,
+  targets: PreviewPageTargetSnapshot[],
+): Promise<{ file: File; hasLayerEdits: boolean; stillOverLimit: boolean }> {
+  const remapped = remapRoleOverlaysToPages(loadPreviewOverlayLayer().items, targets);
+  if (remapped.length === 0) {
+    return { file, hasLayerEdits: false, stillOverLimit: false };
+  }
+  const applied = await applyTextOverlaysToPdf(file, remapped);
+  return {
+    file: applied.file,
+    hasLayerEdits: true,
+    stillOverLimit: applied.stillOverLimit,
+  };
 }
 

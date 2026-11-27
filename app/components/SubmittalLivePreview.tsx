@@ -32,11 +32,9 @@ import {
   subscribePdfEditSaved,
 } from "../lib/pdf/pdfEditNav";
 import {
-  loadPreviewOverlayLayer,
-  remapRoleOverlaysToPages,
+  applyStoredOverlayLayerToPdf,
   stashPreviewPageTargets,
 } from "../lib/pdf/previewOverlayLayer";
-import { applyTextOverlaysToPdf } from "../lib/pdf/textOverlays";
 
 const DEBOUNCE_MS = 600;
 
@@ -194,18 +192,14 @@ async function buildFreshPreviewPdf(
     lastModified: Date.now(),
   });
 
-  const layer = loadPreviewOverlayLayer();
-  const remapped = remapRoleOverlaysToPages(layer.items, targets);
-  let hasLayerEdits = false;
-  if (remapped.length > 0) {
-    const applied = await applyTextOverlaysToPdf(nextFile, remapped);
-    nextFile = applied.file;
-    hasLayerEdits = true;
+  const applied = await applyStoredOverlayLayerToPdf(nextFile, targets);
+  nextFile = applied.file;
+  if (applied.hasLayerEdits) {
     await putFile(PREVIEW_EDIT_FILE_ID, asPdfFile(nextFile));
     markStagedPreviewEdit();
   }
 
-  return { file: nextFile, targets, hasLayerEdits };
+  return { file: nextFile, targets, hasLayerEdits: applied.hasLayerEdits };
 }
 
 /**
