@@ -283,8 +283,8 @@ export const SubmittalLivePreview = forwardRef<
     // True when form data actually changed after we already had a preview.
     const inputsChanged =
       lastInputKeyRef.current !== "" && lastInputKeyRef.current !== inputKey;
-    // Same-window return: remount with ?edited= tick and/or session flag.
-    // Prefer the burned staged PDF only when the form inputs did not change.
+    // Prefer burned staged PDF when inputs did not change: after ?edited=
+    // return, or when the durable staged flag is set (survives quit/relaunch).
     const preferStaged =
       !inputsChanged &&
       (previewEditTick > 0 || hasStagedPreviewEditFlag());

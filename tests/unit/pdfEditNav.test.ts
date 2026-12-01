@@ -21,15 +21,24 @@ describe("pdfEditNav constants", () => {
   });
 });
 
-describe("staged preview session flag", () => {
-  it("marks and clears the same-window remount flag", () => {
+describe("staged preview durable flag", () => {
+  it("marks and clears the quit-safe localStorage flag", () => {
     clearStagedPreviewEdit();
     expect(hasStagedPreviewEditFlag()).toBe(false);
     markStagedPreviewEdit();
     expect(hasStagedPreviewEditFlag()).toBe(true);
-    expect(sessionStorage.getItem(STAGED_PREVIEW_FLAG_KEY)).toBe("1");
+    expect(localStorage.getItem(STAGED_PREVIEW_FLAG_KEY)).toBe("1");
     clearStagedPreviewEdit();
     expect(hasStagedPreviewEditFlag()).toBe(false);
+    expect(localStorage.getItem(STAGED_PREVIEW_FLAG_KEY)).toBeNull();
+  });
+
+  it("migrates a legacy sessionStorage flag into localStorage", () => {
+    clearStagedPreviewEdit();
+    sessionStorage.setItem(STAGED_PREVIEW_FLAG_KEY, "1");
+    expect(hasStagedPreviewEditFlag()).toBe(true);
+    expect(localStorage.getItem(STAGED_PREVIEW_FLAG_KEY)).toBe("1");
+    expect(sessionStorage.getItem(STAGED_PREVIEW_FLAG_KEY)).toBeNull();
   });
 });
 

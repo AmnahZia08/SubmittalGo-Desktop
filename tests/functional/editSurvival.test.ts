@@ -145,4 +145,36 @@ describe("edit survival after form / structure changes", () => {
     // Only cover remaps — still an edit.
     expect(result.file.size).not.toBe(fresh.size);
   });
+
+  it("keeps overlay layer and staged flag after simulated app quit (sessionStorage cleared)", async () => {
+    const targets: PreviewPageTargetSnapshot[] = [{}, {}];
+    mergePreviewOverlayLayer(
+      overlaysToRoleItems(
+        [textOverlay({ id: "cover-1", page: 1, text: "Survive quit" })],
+        targets,
+      ),
+    );
+    const fresh = await makePdfFile(2, "before-quit.pdf");
+    await regenerateAndRestage(fresh, targets);
+
+    // Simulate Electron window close: sessionStorage is wiped, localStorage is not.
+    sessionStorage.clear();
+
+    expect(hasStagedPreviewEditFlag()).toBe(true);
+    expect(loadPreviewOverlayLayer().items).toHaveLength(1);
+    expect(loadPreviewOverlayLayer().items[0]?.overlay.text).toBe("Survive quit");
+
+    const staged = await getFileRetry(PREVIEW_EDIT_FILE_ID);
+    expect(staged).not.toBeNull();
+
+    // Cold start without staged file would still re-apply from durable layer.
+    await deleteFile(PREVIEW_EDIT_FILE_ID);
+    clearStagedPreviewEdit();
+    const relaunch = await makePdfFile(2, "after-relaunch.pdf", {
+      label: "Clean regenerate",
+    });
+    const reapplied = await applyStoredOverlayLayerToPdf(relaunch, targets);
+    expect(reapplied.hasLayerEdits).toBe(true);
+    expect(reapplied.file.size).not.toBe(relaunch.size);
+  });
 });

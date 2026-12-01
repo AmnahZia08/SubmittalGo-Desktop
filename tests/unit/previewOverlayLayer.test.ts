@@ -92,4 +92,37 @@ describe("previewOverlayLayer roles", () => {
     const remapped = remapRoleOverlaysToPages(loadPreviewOverlayLayer().items, [{}, {}]);
     expect(remapped).toHaveLength(0);
   });
+
+  it("persists the overlay layer in localStorage across sessionStorage clear", () => {
+    mergePreviewOverlayLayer([
+      {
+        role: "cover",
+        overlay: textOverlay({ id: "c1", page: 1, text: "Durable" }),
+      },
+    ]);
+    sessionStorage.clear();
+    const layer = loadPreviewOverlayLayer();
+    expect(layer.items).toHaveLength(1);
+    expect(layer.items[0]?.overlay.text).toBe("Durable");
+  });
+
+  it("migrates a legacy sessionStorage overlay layer into localStorage", () => {
+    clearPreviewOverlayLayer();
+    sessionStorage.setItem(
+      "sm_preview_overlay_layer_v1",
+      JSON.stringify({
+        version: 1,
+        items: [
+          {
+            role: "cover",
+            overlay: textOverlay({ id: "legacy", page: 1, text: "From session" }),
+          },
+        ],
+      }),
+    );
+    const layer = loadPreviewOverlayLayer();
+    expect(layer.items[0]?.overlay.text).toBe("From session");
+    expect(localStorage.getItem("sm_preview_overlay_layer_v1")).toBeTruthy();
+    expect(sessionStorage.getItem("sm_preview_overlay_layer_v1")).toBeNull();
+  });
 });

@@ -6,6 +6,9 @@
  * change that regenerated the PDF wiped stamps/text/signatures. This layer is the
  * source of truth for those generated-page overlays and is re-applied after every
  * regenerate.
+ *
+ * Persisted in localStorage so edits survive app quit/relaunch (with a one-time
+ * migrate from older sessionStorage keys).
  */
 import { applyTextOverlaysToPdf, type TextOverlay } from "./textOverlays";
 
@@ -28,6 +31,49 @@ export type PreviewOverlayLayer = {
   version: 1;
   items: PreviewOverlayItem[];
 };
+
+/** Read localStorage, migrating any legacy sessionStorage value once. */
+function readPersisted(key: string): string | null {
+  try {
+    const local = localStorage.getItem(key);
+    if (local != null) return local;
+    const session = sessionStorage.getItem(key);
+    if (session != null) {
+      localStorage.setItem(key, session);
+      sessionStorage.removeItem(key);
+      return session;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function writePersisted(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Quota / private mode
+  }
+  try {
+    sessionStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+function removePersisted(key: string) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+  try {
+    sessionStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
 
 export function roleForPageTarget(
   target: PreviewPageTargetSnapshot | undefined,
@@ -83,7 +129,7 @@ export function remapRoleOverlaysToPages(
 
 export function loadPreviewOverlayLayer(): PreviewOverlayLayer {
   try {
-    const raw = sessionStorage.getItem(PREVIEW_OVERLAY_LAYER_KEY);
+    const raw = readPersisted(PREVIEW_OVERLAY_LAYER_KEY);
     if (!raw) return { version: 1, items: [] };
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return { version: 1, items: [] };
@@ -107,11 +153,7 @@ export function loadPreviewOverlayLayer(): PreviewOverlayLayer {
 }
 
 export function savePreviewOverlayLayer(layer: PreviewOverlayLayer) {
-  try {
-    sessionStorage.setItem(PREVIEW_OVERLAY_LAYER_KEY, JSON.stringify(layer));
-  } catch {
-    // Quota / private mode — regenerate still works; overlays may not survive.
-  }
+  writePersisted(PREVIEW_OVERLAY_LAYER_KEY, JSON.stringify(layer));
 }
 
 /** Merge new items by overlay id (later wins). */
@@ -133,24 +175,16 @@ export function mergePreviewOverlayLayer(items: PreviewOverlayItem[]) {
 }
 
 export function clearPreviewOverlayLayer() {
-  try {
-    sessionStorage.removeItem(PREVIEW_OVERLAY_LAYER_KEY);
-  } catch {
-    // ignore
-  }
+  removePersisted(PREVIEW_OVERLAY_LAYER_KEY);
 }
 
 export function stashPreviewPageTargets(targets: PreviewPageTargetSnapshot[]) {
-  try {
-    sessionStorage.setItem(PREVIEW_PAGE_TARGETS_KEY, JSON.stringify(targets));
-  } catch {
-    // ignore
-  }
+  writePersisted(PREVIEW_PAGE_TARGETS_KEY, JSON.stringify(targets));
 }
 
 export function readStashedPreviewPageTargets(): PreviewPageTargetSnapshot[] {
   try {
-    const raw = sessionStorage.getItem(PREVIEW_PAGE_TARGETS_KEY);
+    const raw = readPersisted(PREVIEW_PAGE_TARGETS_KEY);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as PreviewPageTargetSnapshot[]) : [];
@@ -178,4 +212,3 @@ export async function applyStoredOverlayLayerToPdf(
     stillOverLimit: applied.stillOverLimit,
   };
 }
-

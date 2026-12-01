@@ -44,7 +44,7 @@ describe("staged edit Generate preference", () => {
     expect(result.size).toBe(staged.size);
   });
 
-  it("uses the sessionStorage flag after same-window remount (hasStagedEdits false)", async () => {
+  it("uses the durable staged flag after remount (hasStagedEdits false)", async () => {
     const staged = await makePdfFile(5, "remount-staged.pdf");
     const regenerated = await makePdfFile(1, "fresh.pdf");
     await putFile(PREVIEW_EDIT_FILE_ID, staged);

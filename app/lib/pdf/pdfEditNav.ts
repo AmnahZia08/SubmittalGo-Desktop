@@ -7,21 +7,47 @@ export const PREVIEW_EDIT_FILE_ID = "sm-live-preview-edit";
 export const CUSTOM_INDEX_FILE_ID = "sm-custom-index";
 
 /**
- * sessionStorage flag: full-preview edits were saved to PREVIEW_EDIT_FILE_ID.
- * Required for same-window edit — the submittal page remounts and loses stagedEditsRef.
- * Generated-page overlays also live in previewOverlayLayer and are re-applied after regenerate.
+ * Durable flag: full-preview edits were saved to PREVIEW_EDIT_FILE_ID.
+ * Survives same-window remount and app quit/relaunch (localStorage).
+ * Legacy sessionStorage values are migrated once on read.
  */
 export const STAGED_PREVIEW_FLAG_KEY = "sm_staged_preview_v1";
 
+function readStagedFlag(): string | null {
+  try {
+    const local = localStorage.getItem(STAGED_PREVIEW_FLAG_KEY);
+    if (local != null) return local;
+    const session = sessionStorage.getItem(STAGED_PREVIEW_FLAG_KEY);
+    if (session != null) {
+      localStorage.setItem(STAGED_PREVIEW_FLAG_KEY, session);
+      sessionStorage.removeItem(STAGED_PREVIEW_FLAG_KEY);
+      return session;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export function markStagedPreviewEdit() {
   try {
-    sessionStorage.setItem(STAGED_PREVIEW_FLAG_KEY, "1");
+    localStorage.setItem(STAGED_PREVIEW_FLAG_KEY, "1");
+  } catch {
+    // ignore
+  }
+  try {
+    sessionStorage.removeItem(STAGED_PREVIEW_FLAG_KEY);
   } catch {
     // ignore
   }
 }
 
 export function clearStagedPreviewEdit() {
+  try {
+    localStorage.removeItem(STAGED_PREVIEW_FLAG_KEY);
+  } catch {
+    // ignore
+  }
   try {
     sessionStorage.removeItem(STAGED_PREVIEW_FLAG_KEY);
   } catch {
@@ -30,11 +56,7 @@ export function clearStagedPreviewEdit() {
 }
 
 export function hasStagedPreviewEditFlag(): boolean {
-  try {
-    return sessionStorage.getItem(STAGED_PREVIEW_FLAG_KEY) === "1";
-  } catch {
-    return false;
-  }
+  return readStagedFlag() === "1";
 }
 
 export type PdfEditSavedMessage = {
@@ -57,7 +79,7 @@ export function openPdfEditTab(opts: {
   if (opts.nodeId) params.set("nodeId", opts.nodeId);
   if (opts.page != null && opts.page > 0) params.set("page", String(opts.page));
   // Same window — desktop should not spawn a second Electron/browser window.
-  // Staged edits survive via IndexedDB + STAGED_PREVIEW_FLAG_KEY + ?edited=.
+  // Staged edits survive via IndexedDB + durable STAGED_PREVIEW_FLAG_KEY + ?edited=.
   window.location.assign(`/pdf-edit?${params.toString()}`);
 }
 
