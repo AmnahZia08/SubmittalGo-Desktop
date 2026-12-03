@@ -50,7 +50,7 @@ win:
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
-  artifactName: ${productName}-Setup-${version}.${ext}
+  artifactName: submittal-go-installer-${version}.${ext}
 
 linux:
   icon: electron/assets/icon.png
