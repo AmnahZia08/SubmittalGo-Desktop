@@ -1,6 +1,6 @@
 {
   "name": "submittal-go-desktop",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Submittal Go as an Electron desktop app — same workflows, richer PDF text editing.",
   "author": "Submittal Go",
