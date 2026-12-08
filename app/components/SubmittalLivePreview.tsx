@@ -237,6 +237,7 @@ export const SubmittalLivePreview = forwardRef<
   const lastInputKeyRef = useRef<string>("");
   /** True while the on-screen preview is the staged full-PDF edit (not regenerated). */
   const stagedEditsRef = useRef(false);
+  const [errorDetail, setErrorDetail] = useState<string | null>(null);
   const pageWidth = usePreviewPageWidth(widthProbeRef, {
     lockRef: lockPageWidthRef,
     quantize: 8,
@@ -291,11 +292,14 @@ export const SubmittalLivePreview = forwardRef<
 
     if (preferStaged) {
       setStatus("loading");
+      setErrorDetail(null);
       void (async () => {
         const ok = await applyEditedPreview(inputKey);
         if (requestId !== requestIdRef.current) return;
         if (ok) return;
 
+        // Staged PDF missing — try overlay re-apply on a fresh generate.
+        // If that also has nothing, do NOT show a clean regenerate (hides edits).
         try {
           const { file, targets, hasLayerEdits } = await buildFreshPreviewPdf(
             projectDetails,
@@ -303,18 +307,30 @@ export const SubmittalLivePreview = forwardRef<
             useCustomIndex,
           );
           if (requestId !== requestIdRef.current) return;
-          lastInputKeyRef.current = inputKey;
-          stagedEditsRef.current = hasLayerEdits;
-          if (!hasLayerEdits) clearStagedPreviewEdit();
-          setFile(file);
+          if (hasLayerEdits) {
+            lastInputKeyRef.current = inputKey;
+            stagedEditsRef.current = true;
+            setFile(file);
+            setPageCount(0);
+            setPageTargets(targets);
+            setStatus("ready");
+            return;
+          }
+          setFile(null);
           setPageCount(0);
-          setPageTargets(targets);
-          setStatus("ready");
+          setPageTargets([]);
+          setErrorDetail(
+            "Saved edits could not be loaded. Try Edit → Save again, or restart the app.",
+          );
+          setStatus("error");
         } catch {
           if (requestId !== requestIdRef.current) return;
           setFile(null);
           setPageCount(0);
           setPageTargets([]);
+          setErrorDetail(
+            "Saved edits could not be loaded. Try Edit → Save again, or restart the app.",
+          );
           setStatus("error");
         }
       })();
@@ -325,6 +341,7 @@ export const SubmittalLivePreview = forwardRef<
     // any saved generated-page overlays (stamps / text / signatures).
     const timer = window.setTimeout(() => {
       setStatus("loading");
+      setErrorDetail(null);
       void (async () => {
         try {
           const { file, targets, hasLayerEdits } = await buildFreshPreviewPdf(
@@ -346,6 +363,7 @@ export const SubmittalLivePreview = forwardRef<
           setFile(null);
           setPageCount(0);
           setPageTargets([]);
+          setErrorDetail(null);
           setStatus("error");
         }
       })();
@@ -436,7 +454,8 @@ export const SubmittalLivePreview = forwardRef<
 
         {status === "error" ? (
           <div className="sg-alert sg-alert-error text-xs">
-            Preview unavailable. Check attachments and try again.
+            {errorDetail ||
+              "Preview unavailable. Check attachments and try again."}
           </div>
         ) : null}
 

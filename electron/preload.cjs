@@ -6,6 +6,10 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("submittalDesktop", {
   isDesktop: true,
   getUserDataPath: () => ipcRenderer.invoke("desktop:getUserDataPath"),
+  writeStoredFile: (payload) => ipcRenderer.invoke("desktop:writeStoredFile", payload),
+  readStoredFile: (payload) => ipcRenderer.invoke("desktop:readStoredFile", payload),
+  deleteStoredFile: (payload) => ipcRenderer.invoke("desktop:deleteStoredFile", payload),
+  listStoredFileIds: () => ipcRenderer.invoke("desktop:listStoredFileIds"),
   openPdf: () => ipcRenderer.invoke("desktop:openPdf"),
   savePdf: (payload) => ipcRenderer.invoke("desktop:savePdf", payload),
   listSystemFonts: () => ipcRenderer.invoke("desktop:listSystemFonts"),

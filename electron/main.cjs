@@ -235,6 +235,137 @@ app.on("window-all-closed", () => {
 /** User data folder for local PDF scratch. */
 ipcMain.handle("desktop:getUserDataPath", () => app.getPath("userData"));
 
+/** Persistent PDF/blob store under userData — avoids flaky Chromium IndexedDB on Windows. */
+function storedFilesDir() {
+  return path.join(app.getPath("userData"), "stored-files");
+}
+
+function safeStoredFileId(id) {
+  const safe = String(id || "")
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .slice(0, 180);
+  if (!safe) throw new Error("Invalid file id.");
+  return safe;
+}
+
+function storedFilePaths(id) {
+  const safe = safeStoredFileId(id);
+  const dir = storedFilesDir();
+  return {
+    dir,
+    bin: path.join(dir, `${safe}.bin`),
+    meta: path.join(dir, `${safe}.json`),
+  };
+}
+
+ipcMain.handle("desktop:writeStoredFile", async (_event, payload) => {
+  const { id, dataBase64, name, type } = payload ?? {};
+  if (typeof id !== "string" || !id) {
+    return { ok: false, message: "Missing file id." };
+  }
+  if (typeof dataBase64 !== "string") {
+    return { ok: false, message: "Missing file data." };
+  }
+  try {
+    const { dir, bin, meta } = storedFilePaths(id);
+    await fs.mkdir(dir, { recursive: true });
+    const tmp = `${bin}.tmp`;
+    const buf = Buffer.from(dataBase64, "base64");
+    await fs.writeFile(tmp, buf);
+    await fs.writeFile(
+      meta,
+      JSON.stringify({
+        name: typeof name === "string" && name ? name : `${safeStoredFileId(id)}.pdf`,
+        type: typeof type === "string" && type ? type : "application/pdf",
+      }),
+    );
+    try {
+      await fs.unlink(bin);
+    } catch {
+      // first write
+    }
+    await fs.rename(tmp, bin);
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : "Failed to write stored file.",
+    };
+  }
+});
+
+ipcMain.handle("desktop:readStoredFile", async (_event, payload) => {
+  const { id } = payload ?? {};
+  if (typeof id !== "string" || !id) {
+    return { ok: false, message: "Missing file id." };
+  }
+  try {
+    const { bin, meta } = storedFilePaths(id);
+    const buf = await fs.readFile(bin);
+    let name = `${safeStoredFileId(id)}.pdf`;
+    let type = "application/pdf";
+    try {
+      const raw = await fs.readFile(meta, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.name === "string" && parsed.name) name = parsed.name;
+      if (parsed && typeof parsed.type === "string" && parsed.type) type = parsed.type;
+    } catch {
+      // meta optional
+    }
+    return { ok: true, dataBase64: buf.toString("base64"), name, type };
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+      return { ok: false, missing: true };
+    }
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : "Failed to read stored file.",
+    };
+  }
+});
+
+ipcMain.handle("desktop:deleteStoredFile", async (_event, payload) => {
+  const { id } = payload ?? {};
+  if (typeof id !== "string" || !id) {
+    return { ok: false, message: "Missing file id." };
+  }
+  try {
+    const { bin, meta } = storedFilePaths(id);
+    await Promise.allSettled([fs.unlink(bin), fs.unlink(meta)]);
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : "Failed to delete stored file.",
+    };
+  }
+});
+
+ipcMain.handle("desktop:listStoredFileIds", async () => {
+  try {
+    const dir = storedFilesDir();
+    let entries = [];
+    try {
+      entries = await fs.readdir(dir);
+    } catch (err) {
+      if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+        return { ok: true, ids: [] };
+      }
+      throw err;
+    }
+    const ids = entries
+      .filter((name) => name.endsWith(".bin"))
+      .map((name) => name.slice(0, -4));
+    return { ok: true, ids };
+  } catch (err) {
+    return {
+      ok: false,
+      ids: [],
+      message: err instanceof Error ? err.message : "Failed to list stored files.",
+    };
+  }
+});
+
 ipcMain.handle("desktop:openPdf", async () => {
   const result = await dialog.showOpenDialog(mainWindow ?? undefined, {
     title: "Open PDF",

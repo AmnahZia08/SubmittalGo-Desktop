@@ -11,6 +11,10 @@ describe("electron preload bridge contract", () => {
     for (const method of [
       "isDesktop",
       "getUserDataPath",
+      "writeStoredFile",
+      "readStoredFile",
+      "deleteStoredFile",
+      "listStoredFileIds",
       "openPdf",
       "savePdf",
       "listSystemFonts",

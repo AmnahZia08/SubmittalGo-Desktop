@@ -11,6 +11,27 @@ export type DesktopPdfFile = {
 export type DesktopApi = {
   isDesktop: true;
   getUserDataPath: () => Promise<string>;
+  /** Disk-backed blob store under userData (reliable on Windows vs IndexedDB). */
+  writeStoredFile: (payload: {
+    id: string;
+    dataBase64: string;
+    name?: string;
+    type?: string;
+  }) => Promise<{ ok: boolean; message?: string }>;
+  readStoredFile: (payload: {
+    id: string;
+  }) => Promise<{
+    ok: boolean;
+    missing?: boolean;
+    dataBase64?: string;
+    name?: string;
+    type?: string;
+    message?: string;
+  }>;
+  deleteStoredFile: (payload: {
+    id: string;
+  }) => Promise<{ ok: boolean; message?: string }>;
+  listStoredFileIds: () => Promise<{ ok: boolean; ids: string[]; message?: string }>;
   openPdf: () => Promise<{ ok: boolean; files: DesktopPdfFile[] }>;
   savePdf: (payload: {
     dataBase64: string;

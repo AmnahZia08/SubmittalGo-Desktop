@@ -20,6 +20,10 @@ describe("desktop bridge", () => {
     const api = {
       isDesktop: true as const,
       getUserDataPath: vi.fn(),
+      writeStoredFile: vi.fn(),
+      readStoredFile: vi.fn(),
+      deleteStoredFile: vi.fn(),
+      listStoredFileIds: vi.fn(),
       openPdf: vi.fn(),
       savePdf: vi.fn(),
       listSystemFonts: vi.fn(),
