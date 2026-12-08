@@ -15,8 +15,8 @@ function textOverlay(partial: Partial<TextOverlay> & { id: string; page: number 
     text: "Hello",
     x: 0.1,
     y: 0.2,
-    width: 0.3,
-    height: 0.05,
+    boxW: 0.3,
+    boxH: 0.05,
     fontSize: 12,
     color: "#102033",
     ...partial,
@@ -24,8 +24,8 @@ function textOverlay(partial: Partial<TextOverlay> & { id: string; page: number 
 }
 
 describe("previewOverlayLayer roles", () => {
-  beforeEach(() => {
-    clearPreviewOverlayLayer();
+  beforeEach(async () => {
+    await clearPreviewOverlayLayer();
   });
 
   it("assigns stable roles for cover, headings, and attachments", () => {
@@ -41,7 +41,7 @@ describe("previewOverlayLayer roles", () => {
     ).toBe("att:a1:p2");
   });
 
-  it("round-trips overlays across a structure change (new attachment)", () => {
+  it("round-trips overlays across a structure change (new attachment)", async () => {
     const before: PreviewPageTargetSnapshot[] = [
       {},
       {},
@@ -61,7 +61,7 @@ describe("previewOverlayLayer roles", () => {
     const items = overlaysToRoleItems([stamp, headingNote], before);
     expect(items.map((i) => i.role)).toEqual(["cover", "heading:a1"]);
 
-    mergePreviewOverlayLayer(items);
+    await mergePreviewOverlayLayer(items);
     expect(loadPreviewOverlayLayer().items).toHaveLength(2);
 
     // New attachment inserted — cover + heading:a1 still remap.
@@ -82,8 +82,8 @@ describe("previewOverlayLayer roles", () => {
     expect(heading?.page).toBe(5);
   });
 
-  it("drops overlays whose role no longer exists", () => {
-    mergePreviewOverlayLayer([
+  it("drops overlays whose role no longer exists", async () => {
+    await mergePreviewOverlayLayer([
       {
         role: "heading:gone",
         overlay: textOverlay({ id: "x", page: 2 }),
@@ -93,8 +93,8 @@ describe("previewOverlayLayer roles", () => {
     expect(remapped).toHaveLength(0);
   });
 
-  it("persists the overlay layer in localStorage across sessionStorage clear", () => {
-    mergePreviewOverlayLayer([
+  it("persists the overlay layer in localStorage across sessionStorage clear", async () => {
+    await mergePreviewOverlayLayer([
       {
         role: "cover",
         overlay: textOverlay({ id: "c1", page: 1, text: "Durable" }),
@@ -106,8 +106,8 @@ describe("previewOverlayLayer roles", () => {
     expect(layer.items[0]?.overlay.text).toBe("Durable");
   });
 
-  it("migrates a legacy sessionStorage overlay layer into localStorage", () => {
-    clearPreviewOverlayLayer();
+  it("migrates a legacy sessionStorage overlay layer into localStorage", async () => {
+    await clearPreviewOverlayLayer();
     sessionStorage.setItem(
       "sm_preview_overlay_layer_v1",
       JSON.stringify({

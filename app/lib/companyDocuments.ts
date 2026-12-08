@@ -1,10 +1,21 @@
 /**
  * User-managed company document library.
- * PDFs are stored in IndexedDB on this device and survive app updates.
+ * Desktop: PDF bytes on disk under userData (reliable on Windows).
+ * Browser: IndexedDB. Desktop migrates legacy IndexedDB docs to disk on first list.
  * Files over 1 MB are compressed toward that size on upload; if still over, they are stored as-is.
  */
 
+import {
+  deleteDiskRecord,
+  isDiskStoreAvailable,
+  listDiskRecords,
+  readDiskRecord,
+  writeDiskRecord,
+} from "./desktop/diskRecordStore";
+import { fileToBase64 } from "./desktop/bridge";
 import { compressPdfUnderMaxBytes } from "./pdf/compressPdf";
+
+const COMPANY_DISK_PREFIX = "cd";
 
 const DB_NAME = "submittal-company-docs";
 const DB_VERSION = 1;
@@ -167,14 +178,118 @@ export function validateCompanyDocumentFiles(files: File[]): {
   };
 }
 
+async function listCompanyRecordsFromIdb(): Promise<CompanyDocumentRecord[]> {
+  try {
+    return (await runStore<CompanyDocumentRecord[]>("readonly", (store) =>
+      store.getAll(),
+    )) ?? [];
+  } catch {
+    return [];
+  }
+}
+
+function metaFromDiskRow(row: {
+  id: string;
+  name: string;
+  record: Record<string, unknown>;
+}): CompanyDocument | null {
+  const fileName =
+    typeof row.record.fileName === "string" && row.record.fileName
+      ? row.record.fileName
+      : row.name;
+  const label =
+    typeof row.record.label === "string" && row.record.label
+      ? row.record.label
+      : formatCompanyDocumentLabel(fileName);
+  const addedAt =
+    typeof row.record.addedAt === "number" ? row.record.addedAt : Date.now();
+  return { id: row.id, fileName, label, addedAt };
+}
+
+async function persistCompanyRecordToDisk(
+  record: CompanyDocumentRecord,
+): Promise<void> {
+  const dataBase64 = await fileToBase64(record.file);
+  await writeDiskRecord({
+    prefix: COMPANY_DISK_PREFIX,
+    id: record.id,
+    dataBase64,
+    name: record.fileName,
+    type: "application/pdf",
+    record: {
+      id: record.id,
+      fileName: record.fileName,
+      label: record.label,
+      addedAt: record.addedAt,
+    },
+  });
+}
+
+async function listCompanyMetaFromDisk(): Promise<CompanyDocument[]> {
+  const rows = await listDiskRecords(COMPANY_DISK_PREFIX);
+  const out: CompanyDocument[] = [];
+  for (const row of rows) {
+    const meta = metaFromDiskRow(row);
+    if (meta) out.push(meta);
+  }
+  return out;
+}
+
+async function migrateCompanyDocsIdbToDiskIfNeeded(): Promise<CompanyDocument[]> {
+  let disk = await listCompanyMetaFromDisk();
+  if (disk.length > 0) return disk;
+  const legacy = await listCompanyRecordsFromIdb();
+  if (legacy.length === 0) return [];
+  for (const row of legacy) {
+    if (!row?.file) continue;
+    const record: CompanyDocumentRecord = {
+      id: row.id,
+      fileName: row.fileName || "document.pdf",
+      label: row.label || formatCompanyDocumentLabel(row.fileName || "document.pdf"),
+      addedAt: row.addedAt || Date.now(),
+      file: new File([row.file], row.fileName || "document.pdf", {
+        type: "application/pdf",
+        lastModified: row.addedAt || Date.now(),
+      }),
+    };
+    await persistCompanyRecordToDisk(record);
+  }
+  disk = await listCompanyMetaFromDisk();
+  return disk;
+}
+
 export async function listCompanyDocuments(): Promise<CompanyDocument[]> {
-  const rows = await runStore<CompanyDocumentRecord[]>("readonly", (store) => store.getAll());
-  return (rows ?? [])
+  if (isDiskStoreAvailable()) {
+    const rows = await migrateCompanyDocsIdbToDiskIfNeeded();
+    return rows.sort((a, b) =>
+      a.label.localeCompare(b.label, undefined, { sensitivity: "base" }),
+    );
+  }
+  const rows = await listCompanyRecordsFromIdb();
+  return rows
     .map(toMeta)
     .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
 }
 
 export async function loadCompanyDocument(id: string): Promise<File> {
+  if (isDiskStoreAvailable()) {
+    const row = await readDiskRecord(COMPANY_DISK_PREFIX, id);
+    if (!row) throw new Error("Company document not found.");
+    const fileName =
+      typeof row.record.fileName === "string" && row.record.fileName
+        ? row.record.fileName
+        : row.name || "document.pdf";
+    const addedAt =
+      typeof row.record.addedAt === "number" ? row.record.addedAt : Date.now();
+    const binary = atob(row.dataBase64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new File([bytes], fileName, {
+      type: "application/pdf",
+      lastModified: addedAt,
+    });
+  }
+
   const row = await runStore<CompanyDocumentRecord | undefined>("readonly", (store) =>
     store.get(id),
   );
@@ -210,9 +325,41 @@ export async function addCompanyDocuments(files: File[]): Promise<{
     prepared.push(await prepareCompanyDocumentFile(file));
   }
 
-  const existing = await runStore<CompanyDocumentRecord[]>("readonly", (store) => store.getAll());
+  if (isDiskStoreAvailable()) {
+    const existing = await migrateCompanyDocsIdbToDiskIfNeeded();
+    const byName = new Map(
+      existing.map((row) => [row.fileName.toLowerCase(), row] as const),
+    );
+    const added: CompanyDocument[] = [];
+    for (const file of prepared) {
+      const fileName = file.name.trim() || "document.pdf";
+      const prior = byName.get(fileName.toLowerCase());
+      const id = prior?.id ?? crypto.randomUUID();
+      const record: CompanyDocumentRecord = {
+        id,
+        fileName,
+        label: formatCompanyDocumentLabel(fileName),
+        addedAt: Date.now(),
+        file: new File([file], fileName, {
+          type: "application/pdf",
+          lastModified: file.lastModified || Date.now(),
+        }),
+      };
+      await persistCompanyRecordToDisk(record);
+      try {
+        await runStore("readwrite", (store) => store.put(record));
+      } catch {
+        // Disk is source of truth on desktop.
+      }
+      byName.set(fileName.toLowerCase(), toMeta(record));
+      added.push(toMeta(record));
+    }
+    return { added, skippedMessage };
+  }
+
+  const existing = await listCompanyRecordsFromIdb();
   const byName = new Map(
-    (existing ?? []).map((row) => [row.fileName.toLowerCase(), row] as const),
+    existing.map((row) => [row.fileName.toLowerCase(), row] as const),
   );
 
   const added: CompanyDocument[] = [];
@@ -248,5 +395,14 @@ export async function addCompanyDocuments(files: File[]): Promise<{
 }
 
 export async function removeCompanyDocument(id: string): Promise<void> {
+  if (isDiskStoreAvailable()) {
+    await deleteDiskRecord(COMPANY_DISK_PREFIX, id);
+    try {
+      await runStore("readwrite", (store) => store.delete(id));
+    } catch {
+      // ignore
+    }
+    return;
+  }
   await runStore("readwrite", (store) => store.delete(id));
 }

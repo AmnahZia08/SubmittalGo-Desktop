@@ -1,10 +1,21 @@
 /**
  * User library for signature and company-stamp images.
- * Assets are stored as PNG in IndexedDB (transparency-friendly) and survive app updates.
+ * Desktop: PNG bytes on disk under userData (reliable on Windows).
+ * Browser: IndexedDB. Desktop also best-effort mirrors to IndexedDB and migrates
+ * any legacy IndexedDB library to disk on first list.
  *
  * Signature/stamp uploads use @imgly/background-removal (lazy-loaded on first use).
  * If that fails, a canvas paper knock-out is used as fallback. Result is always PNG.
  */
+
+import {
+  deleteDiskRecord,
+  isDiskStoreAvailable,
+  listDiskRecords,
+  writeDiskRecord,
+} from "./desktop/diskRecordStore";
+
+const IMAGE_DISK_PREFIX = "ia";
 
 const DB_NAME = "submittal-image-assets";
 const DB_VERSION = 1;
@@ -430,11 +441,89 @@ export function assetDataUrl(asset: Pick<ImageAsset, "mimeType" | "dataBase64">)
   return `data:${asset.mimeType};base64,${asset.dataBase64}`;
 }
 
+function isImageAsset(value: unknown): value is ImageAsset {
+  if (!value || typeof value !== "object") return false;
+  const a = value as Partial<ImageAsset>;
+  return (
+    typeof a.id === "string" &&
+    (a.kind === "signature" || a.kind === "stamp") &&
+    typeof a.name === "string" &&
+    a.mimeType === "image/png" &&
+    typeof a.dataBase64 === "string" &&
+    typeof a.addedAt === "number"
+  );
+}
+
+async function listImageAssetsFromIdb(): Promise<ImageAsset[]> {
+  try {
+    const all = await runStore<ImageAsset[]>("readonly", (store) => store.getAll());
+    return (all ?? []).filter(isImageAsset);
+  } catch {
+    return [];
+  }
+}
+
+async function persistImageAssetToDisk(asset: ImageAsset): Promise<void> {
+  await writeDiskRecord({
+    prefix: IMAGE_DISK_PREFIX,
+    id: asset.id,
+    dataBase64: asset.dataBase64,
+    name: asset.name,
+    type: asset.mimeType,
+    record: {
+      id: asset.id,
+      kind: asset.kind,
+      name: asset.name,
+      mimeType: asset.mimeType,
+      addedAt: asset.addedAt,
+    },
+  });
+}
+
+async function listImageAssetsFromDisk(): Promise<ImageAsset[]> {
+  const rows = await listDiskRecords(IMAGE_DISK_PREFIX);
+  const assets: ImageAsset[] = [];
+  for (const row of rows) {
+    const kind = row.record.kind;
+    const addedAt = row.record.addedAt;
+    const name =
+      typeof row.record.name === "string" && row.record.name
+        ? row.record.name
+        : row.name;
+    if (kind !== "signature" && kind !== "stamp") continue;
+    if (typeof addedAt !== "number") continue;
+    assets.push({
+      id: row.id,
+      kind,
+      name,
+      mimeType: "image/png",
+      dataBase64: row.dataBase64,
+      addedAt,
+    });
+  }
+  return assets;
+}
+
+/** One-time migrate legacy IndexedDB library onto disk when disk is empty. */
+async function migrateImageAssetsIdbToDiskIfNeeded(): Promise<ImageAsset[]> {
+  let disk = await listImageAssetsFromDisk();
+  if (disk.length > 0) return disk;
+  const legacy = await listImageAssetsFromIdb();
+  if (legacy.length === 0) return [];
+  for (const asset of legacy) {
+    await persistImageAssetToDisk(asset);
+  }
+  disk = await listImageAssetsFromDisk();
+  return disk;
+}
+
 export async function listImageAssets(kind: ImageAssetKind): Promise<ImageAsset[]> {
-  const all = await runStore<ImageAsset[]>("readonly", (store) => store.getAll());
-  return (all ?? [])
-    .filter((a) => a.kind === kind)
-    .sort((a, b) => b.addedAt - a.addedAt);
+  if (isDiskStoreAvailable()) {
+    const all = await migrateImageAssetsIdbToDiskIfNeeded();
+    return all.filter((a) => a.kind === kind).sort((a, b) => b.addedAt - a.addedAt);
+  }
+  const all = await listImageAssetsFromIdb();
+  return all.filter((a) => a.kind === kind).sort((a, b) => b.addedAt - a.addedAt);
 }
 
 export async function addImageAssets(
@@ -478,6 +567,20 @@ export async function addImageAssets(
     );
   }
 
+  if (isDiskStoreAvailable()) {
+    for (const asset of prepared) {
+      await persistImageAssetToDisk(asset);
+    }
+    try {
+      await runReadwrite((store) => {
+        for (const asset of prepared) store.put(asset);
+      });
+    } catch {
+      // Disk is source of truth on desktop.
+    }
+    return prepared;
+  }
+
   await runReadwrite((store) => {
     for (const asset of prepared) {
       store.put(asset);
@@ -488,6 +591,15 @@ export async function addImageAssets(
 }
 
 export async function removeImageAsset(id: string): Promise<void> {
+  if (isDiskStoreAvailable()) {
+    await deleteDiskRecord(IMAGE_DISK_PREFIX, id);
+    try {
+      await runStore("readwrite", (store) => store.delete(id));
+    } catch {
+      // ignore IDB cleanup failures
+    }
+    return;
+  }
   await runStore("readwrite", (store) => store.delete(id));
 }
 

@@ -45,23 +45,23 @@ async function regenerateAndRestage(
   const applied = await applyStoredOverlayLayerToPdf(freshPdf, targets);
   if (applied.hasLayerEdits) {
     await putFile(PREVIEW_EDIT_FILE_ID, asPdfFile(applied.file));
-    markStagedPreviewEdit();
+    await markStagedPreviewEdit();
   } else {
-    clearStagedPreviewEdit();
+    await clearStagedPreviewEdit();
   }
   return applied;
 }
 
 describe("edit survival after form / structure changes", () => {
   beforeEach(async () => {
-    clearPreviewOverlayLayer();
-    clearStagedPreviewEdit();
+    await clearPreviewOverlayLayer();
+    await clearStagedPreviewEdit();
     await deleteFile(PREVIEW_EDIT_FILE_ID);
   });
 
   it("re-applies cover text onto a freshly regenerated PDF", async () => {
     const beforeTargets: PreviewPageTargetSnapshot[] = [{}, {}];
-    mergePreviewOverlayLayer(
+    await mergePreviewOverlayLayer(
       overlaysToRoleItems(
         [textOverlay({ id: "cover-1", page: 1, text: "ACME Tower" })],
         beforeTargets,
@@ -89,7 +89,7 @@ describe("edit survival after form / structure changes", () => {
       { heading: true, sectionId: "a1" },
       { attachment: { fileId: "a1", name: "Specs", page: 1 }, sectionId: "a1" },
     ];
-    mergePreviewOverlayLayer(
+    await mergePreviewOverlayLayer(
       overlaysToRoleItems(
         [
           textOverlay({ id: "cover-1", page: 1, text: "Cover stamp text" }),
@@ -127,7 +127,7 @@ describe("edit survival after form / structure changes", () => {
   });
 
   it("drops overlays for removed attachments but keeps cover", async () => {
-    mergePreviewOverlayLayer([
+    await mergePreviewOverlayLayer([
       {
         role: "cover",
         overlay: textOverlay({ id: "cover-1", page: 1, text: "Keep me" }),
@@ -148,7 +148,7 @@ describe("edit survival after form / structure changes", () => {
 
   it("keeps overlay layer and staged flag after simulated app quit (sessionStorage cleared)", async () => {
     const targets: PreviewPageTargetSnapshot[] = [{}, {}];
-    mergePreviewOverlayLayer(
+    await mergePreviewOverlayLayer(
       overlaysToRoleItems(
         [textOverlay({ id: "cover-1", page: 1, text: "Survive quit" })],
         targets,
@@ -169,7 +169,7 @@ describe("edit survival after form / structure changes", () => {
 
     // Cold start without staged file would still re-apply from durable layer.
     await deleteFile(PREVIEW_EDIT_FILE_ID);
-    clearStagedPreviewEdit();
+    await clearStagedPreviewEdit();
     const relaunch = await makePdfFile(2, "after-relaunch.pdf", {
       label: "Clean regenerate",
     });

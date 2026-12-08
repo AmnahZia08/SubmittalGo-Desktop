@@ -22,19 +22,19 @@ describe("pdfEditNav constants", () => {
 });
 
 describe("staged preview durable flag", () => {
-  it("marks and clears the quit-safe localStorage flag", () => {
-    clearStagedPreviewEdit();
+  it("marks and clears the quit-safe localStorage flag", async () => {
+    await clearStagedPreviewEdit();
     expect(hasStagedPreviewEditFlag()).toBe(false);
-    markStagedPreviewEdit();
+    await markStagedPreviewEdit();
     expect(hasStagedPreviewEditFlag()).toBe(true);
     expect(localStorage.getItem(STAGED_PREVIEW_FLAG_KEY)).toBe("1");
-    clearStagedPreviewEdit();
+    await clearStagedPreviewEdit();
     expect(hasStagedPreviewEditFlag()).toBe(false);
     expect(localStorage.getItem(STAGED_PREVIEW_FLAG_KEY)).toBeNull();
   });
 
-  it("migrates a legacy sessionStorage flag into localStorage", () => {
-    clearStagedPreviewEdit();
+  it("migrates a legacy sessionStorage flag into localStorage", async () => {
+    await clearStagedPreviewEdit();
     sessionStorage.setItem(STAGED_PREVIEW_FLAG_KEY, "1");
     expect(hasStagedPreviewEditFlag()).toBe(true);
     expect(localStorage.getItem(STAGED_PREVIEW_FLAG_KEY)).toBe("1");

@@ -1,19 +1,30 @@
 /**
  * Role-keyed overlays for generated submittal pages (cover, index, headings, NA).
  *
- * Attachment-page edits live on the attachment files in IndexedDB. Generated-page
- * edits used to live only as burned pixels in PREVIEW_EDIT_FILE_ID, so any form
- * change that regenerated the PDF wiped stamps/text/signatures. This layer is the
- * source of truth for those generated-page overlays and is re-applied after every
- * regenerate.
+ * Attachment-page edits live on the attachment files (disk-backed on desktop).
+ * Generated-page edits used to live only as burned pixels in PREVIEW_EDIT_FILE_ID,
+ * so any form change that regenerated the PDF wiped stamps/text/signatures. This
+ * layer is the source of truth for those generated-page overlays and is re-applied
+ * after every regenerate.
  *
- * Persisted in localStorage so edits survive app quit/relaunch (with a one-time
- * migrate from older sessionStorage keys).
+ * Browser: localStorage (with sessionStorage migrate).
+ * Desktop: disk under userData is required; localStorage is a sync cache hydrated
+ * from disk before reads on critical paths.
  */
+import {
+  deleteJsonDiskRecord,
+  isDiskStoreAvailable,
+  readJsonDiskRecord,
+  writeJsonDiskRecord,
+} from "../desktop/diskRecordStore";
 import { applyTextOverlaysToPdf, type TextOverlay } from "./textOverlays";
+import { hydrateStagedPreviewFlagFromDisk } from "./pdfEditNav";
 
 export const PREVIEW_OVERLAY_LAYER_KEY = "sm_preview_overlay_layer_v1";
 export const PREVIEW_PAGE_TARGETS_KEY = "sm_preview_page_targets_v1";
+
+const OVERLAY_DISK_ID = "overlay-layer";
+const TARGETS_DISK_ID = "page-targets";
 
 export type PreviewPageTargetSnapshot = {
   attachment?: { fileId: string; name: string; page: number };
@@ -49,7 +60,7 @@ function readPersisted(key: string): string | null {
   return null;
 }
 
-function writePersisted(key: string, value: string) {
+function writePersistedLocal(key: string, value: string) {
   try {
     localStorage.setItem(key, value);
   } catch {
@@ -62,7 +73,7 @@ function writePersisted(key: string, value: string) {
   }
 }
 
-function removePersisted(key: string) {
+function removePersistedLocal(key: string) {
   try {
     localStorage.removeItem(key);
   } catch {
@@ -73,6 +84,42 @@ function removePersisted(key: string) {
   } catch {
     // ignore
   }
+}
+
+async function writePersistedDurable(key: string, diskId: string, value: string) {
+  writePersistedLocal(key, value);
+  if (isDiskStoreAvailable()) {
+    await writeJsonDiskRecord(diskId, value);
+  }
+}
+
+async function removePersistedDurable(key: string, diskId: string) {
+  removePersistedLocal(key);
+  if (isDiskStoreAvailable()) {
+    await deleteJsonDiskRecord(diskId);
+  }
+}
+
+async function hydrateKeyFromDisk(key: string, diskId: string) {
+  if (!isDiskStoreAvailable()) return;
+  const fromDisk = await readJsonDiskRecord(diskId);
+  if (fromDisk != null) {
+    writePersistedLocal(key, fromDisk);
+    return;
+  }
+  const local = readPersisted(key);
+  if (local != null) {
+    await writeJsonDiskRecord(diskId, local);
+  }
+}
+
+/** Pull overlay + target + staged-flag metadata from disk into localStorage. */
+export async function hydratePreviewPersistenceFromDisk() {
+  await Promise.all([
+    hydrateKeyFromDisk(PREVIEW_OVERLAY_LAYER_KEY, OVERLAY_DISK_ID),
+    hydrateKeyFromDisk(PREVIEW_PAGE_TARGETS_KEY, TARGETS_DISK_ID),
+    hydrateStagedPreviewFlagFromDisk(),
+  ]);
 }
 
 export function roleForPageTarget(
@@ -152,12 +199,16 @@ export function loadPreviewOverlayLayer(): PreviewOverlayLayer {
   }
 }
 
-export function savePreviewOverlayLayer(layer: PreviewOverlayLayer) {
-  writePersisted(PREVIEW_OVERLAY_LAYER_KEY, JSON.stringify(layer));
+export async function savePreviewOverlayLayer(layer: PreviewOverlayLayer) {
+  await writePersistedDurable(
+    PREVIEW_OVERLAY_LAYER_KEY,
+    OVERLAY_DISK_ID,
+    JSON.stringify(layer),
+  );
 }
 
 /** Merge new items by overlay id (later wins). */
-export function mergePreviewOverlayLayer(items: PreviewOverlayItem[]) {
+export async function mergePreviewOverlayLayer(items: PreviewOverlayItem[]) {
   const current = loadPreviewOverlayLayer();
   const byId = new Map<string, PreviewOverlayItem>();
   for (const item of current.items) {
@@ -170,16 +221,20 @@ export function mergePreviewOverlayLayer(items: PreviewOverlayItem[]) {
     version: 1,
     items: Array.from(byId.values()),
   };
-  savePreviewOverlayLayer(next);
+  await savePreviewOverlayLayer(next);
   return next;
 }
 
-export function clearPreviewOverlayLayer() {
-  removePersisted(PREVIEW_OVERLAY_LAYER_KEY);
+export async function clearPreviewOverlayLayer() {
+  await removePersistedDurable(PREVIEW_OVERLAY_LAYER_KEY, OVERLAY_DISK_ID);
 }
 
-export function stashPreviewPageTargets(targets: PreviewPageTargetSnapshot[]) {
-  writePersisted(PREVIEW_PAGE_TARGETS_KEY, JSON.stringify(targets));
+export async function stashPreviewPageTargets(targets: PreviewPageTargetSnapshot[]) {
+  await writePersistedDurable(
+    PREVIEW_PAGE_TARGETS_KEY,
+    TARGETS_DISK_ID,
+    JSON.stringify(targets),
+  );
 }
 
 export function readStashedPreviewPageTargets(): PreviewPageTargetSnapshot[] {
@@ -201,6 +256,7 @@ export async function applyStoredOverlayLayerToPdf(
   file: File,
   targets: PreviewPageTargetSnapshot[],
 ): Promise<{ file: File; hasLayerEdits: boolean; stillOverLimit: boolean }> {
+  await hydratePreviewPersistenceFromDisk();
   const remapped = remapRoleOverlaysToPages(loadPreviewOverlayLayer().items, targets);
   if (remapped.length === 0) {
     return { file, hasLayerEdits: false, stillOverLimit: false };

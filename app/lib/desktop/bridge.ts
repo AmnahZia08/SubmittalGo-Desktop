@@ -17,6 +17,8 @@ export type DesktopApi = {
     dataBase64: string;
     name?: string;
     type?: string;
+    /** Optional JSON metadata persisted next to the blob (stamps, company docs, …). */
+    record?: Record<string, unknown>;
   }) => Promise<{ ok: boolean; message?: string }>;
   readStoredFile: (payload: {
     id: string;
@@ -26,6 +28,7 @@ export type DesktopApi = {
     dataBase64?: string;
     name?: string;
     type?: string;
+    record?: Record<string, unknown>;
     message?: string;
   }>;
   deleteStoredFile: (payload: {

@@ -33,6 +33,7 @@ import {
 } from "../lib/pdf/pdfEditNav";
 import {
   applyStoredOverlayLayerToPdf,
+  hydratePreviewPersistenceFromDisk,
   stashPreviewPageTargets,
 } from "../lib/pdf/previewOverlayLayer";
 
@@ -196,7 +197,7 @@ async function buildFreshPreviewPdf(
   nextFile = applied.file;
   if (applied.hasLayerEdits) {
     await putFile(PREVIEW_EDIT_FILE_ID, asPdfFile(nextFile));
-    markStagedPreviewEdit();
+    await markStagedPreviewEdit();
   }
 
   return { file: nextFile, targets, hasLayerEdits: applied.hasLayerEdits };
@@ -237,6 +238,7 @@ export const SubmittalLivePreview = forwardRef<
   const lastInputKeyRef = useRef<string>("");
   /** True while the on-screen preview is the staged full-PDF edit (not regenerated). */
   const stagedEditsRef = useRef(false);
+  const previewDebounceTimerRef = useRef<number | undefined>(undefined);
   const [errorDetail, setErrorDetail] = useState<string | null>(null);
   const pageWidth = usePreviewPageWidth(widthProbeRef, {
     lockRef: lockPageWidthRef,
@@ -251,7 +253,7 @@ export const SubmittalLivePreview = forwardRef<
     const edited = await getFileRetry(PREVIEW_EDIT_FILE_ID);
     if (!edited) return false;
     stagedEditsRef.current = true;
-    markStagedPreviewEdit();
+    await markStagedPreviewEdit();
     lastInputKeyRef.current =
       inputKey ??
       previewInputKey(projectDetails, attachments, revisionKey, useCustomIndex);
@@ -281,19 +283,28 @@ export const SubmittalLivePreview = forwardRef<
     if (inputKey === lastInputKeyRef.current && fileRef.current) return;
 
     const requestId = ++requestIdRef.current;
-    // True when form data actually changed after we already had a preview.
-    const inputsChanged =
-      lastInputKeyRef.current !== "" && lastInputKeyRef.current !== inputKey;
-    // Prefer burned staged PDF when inputs did not change: after ?edited=
-    // return, or when the durable staged flag is set (survives quit/relaunch).
-    const preferStaged =
-      !inputsChanged &&
-      (previewEditTick > 0 || hasStagedPreviewEditFlag());
+    if (previewDebounceTimerRef.current != null) {
+      window.clearTimeout(previewDebounceTimerRef.current);
+      previewDebounceTimerRef.current = undefined;
+    }
 
-    if (preferStaged) {
-      setStatus("loading");
-      setErrorDetail(null);
-      void (async () => {
+    void (async () => {
+      // Disk → localStorage before reading staged flag / overlay layer (Windows).
+      await hydratePreviewPersistenceFromDisk();
+      if (requestId !== requestIdRef.current) return;
+
+      // True when form data actually changed after we already had a preview.
+      const inputsChanged =
+        lastInputKeyRef.current !== "" && lastInputKeyRef.current !== inputKey;
+      // Prefer burned staged PDF when inputs did not change: after ?edited=
+      // return, or when the durable staged flag is set (survives quit/relaunch).
+      const preferStaged =
+        !inputsChanged &&
+        (previewEditTick > 0 || hasStagedPreviewEditFlag());
+
+      if (preferStaged) {
+        setStatus("loading");
+        setErrorDetail(null);
         const ok = await applyEditedPreview(inputKey);
         if (requestId !== requestIdRef.current) return;
         if (ok) return;
@@ -333,44 +344,47 @@ export const SubmittalLivePreview = forwardRef<
           );
           setStatus("error");
         }
-      })();
-      return;
-    }
+        return;
+      }
 
-    // Inputs changed (or first load) — regenerate from form data, then re-apply
-    // any saved generated-page overlays (stamps / text / signatures).
-    const timer = window.setTimeout(() => {
-      setStatus("loading");
-      setErrorDetail(null);
-      void (async () => {
-        try {
-          const { file, targets, hasLayerEdits } = await buildFreshPreviewPdf(
-            projectDetails,
-            attachments,
-            useCustomIndex,
-          );
-          if (requestId !== requestIdRef.current) return;
+      // Inputs changed (or first load) — regenerate from form data, then re-apply
+      // any saved generated-page overlays (stamps / text / signatures).
+      previewDebounceTimerRef.current = window.setTimeout(() => {
+        setStatus("loading");
+        setErrorDetail(null);
+        void (async () => {
+          try {
+            const { file, targets, hasLayerEdits } = await buildFreshPreviewPdf(
+              projectDetails,
+              attachments,
+              useCustomIndex,
+            );
+            if (requestId !== requestIdRef.current) return;
 
-          lastInputKeyRef.current = inputKey;
-          stagedEditsRef.current = hasLayerEdits;
-          if (!hasLayerEdits) clearStagedPreviewEdit();
-          setFile(file);
-          setPageCount(0);
-          setPageTargets(targets);
-          setStatus("ready");
-        } catch {
-          if (requestId !== requestIdRef.current) return;
-          setFile(null);
-          setPageCount(0);
-          setPageTargets([]);
-          setErrorDetail(null);
-          setStatus("error");
-        }
-      })();
-    }, DEBOUNCE_MS);
+            lastInputKeyRef.current = inputKey;
+            stagedEditsRef.current = hasLayerEdits;
+            if (!hasLayerEdits) await clearStagedPreviewEdit();
+            setFile(file);
+            setPageCount(0);
+            setPageTargets(targets);
+            setStatus("ready");
+          } catch {
+            if (requestId !== requestIdRef.current) return;
+            setFile(null);
+            setPageCount(0);
+            setPageTargets([]);
+            setErrorDetail(null);
+            setStatus("error");
+          }
+        })();
+      }, DEBOUNCE_MS);
+    })();
 
     return () => {
-      window.clearTimeout(timer);
+      if (previewDebounceTimerRef.current != null) {
+        window.clearTimeout(previewDebounceTimerRef.current);
+        previewDebounceTimerRef.current = undefined;
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectDetails, attachments, revisionKey, useCustomIndex, previewEditTick]);
@@ -423,7 +437,7 @@ export const SubmittalLivePreview = forwardRef<
     if (!current) return;
     await putFile(PREVIEW_EDIT_FILE_ID, asPdfFile(current));
     // So pdf-edit can map overlays onto stable page roles on save.
-    stashPreviewPageTargets(pageTargets);
+    await stashPreviewPageTargets(pageTargets);
     openPdfEditTab({
       fileId: PREVIEW_EDIT_FILE_ID,
       returnTo: "/submittal-go",

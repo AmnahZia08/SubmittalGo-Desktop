@@ -259,7 +259,7 @@ function storedFilePaths(id) {
 }
 
 ipcMain.handle("desktop:writeStoredFile", async (_event, payload) => {
-  const { id, dataBase64, name, type } = payload ?? {};
+  const { id, dataBase64, name, type, record } = payload ?? {};
   if (typeof id !== "string" || !id) {
     return { ok: false, message: "Missing file id." };
   }
@@ -272,13 +272,15 @@ ipcMain.handle("desktop:writeStoredFile", async (_event, payload) => {
     const tmp = `${bin}.tmp`;
     const buf = Buffer.from(dataBase64, "base64");
     await fs.writeFile(tmp, buf);
-    await fs.writeFile(
-      meta,
-      JSON.stringify({
-        name: typeof name === "string" && name ? name : `${safeStoredFileId(id)}.pdf`,
-        type: typeof type === "string" && type ? type : "application/pdf",
-      }),
-    );
+    /** @type {Record<string, unknown>} */
+    const metaBody = {
+      name: typeof name === "string" && name ? name : `${safeStoredFileId(id)}.pdf`,
+      type: typeof type === "string" && type ? type : "application/pdf",
+    };
+    if (record && typeof record === "object" && !Array.isArray(record)) {
+      metaBody.record = record;
+    }
+    await fs.writeFile(meta, JSON.stringify(metaBody));
     try {
       await fs.unlink(bin);
     } catch {
@@ -304,15 +306,20 @@ ipcMain.handle("desktop:readStoredFile", async (_event, payload) => {
     const buf = await fs.readFile(bin);
     let name = `${safeStoredFileId(id)}.pdf`;
     let type = "application/pdf";
+    /** @type {Record<string, unknown> | undefined} */
+    let record;
     try {
       const raw = await fs.readFile(meta, "utf8");
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed.name === "string" && parsed.name) name = parsed.name;
       if (parsed && typeof parsed.type === "string" && parsed.type) type = parsed.type;
+      if (parsed && parsed.record && typeof parsed.record === "object" && !Array.isArray(parsed.record)) {
+        record = parsed.record;
+      }
     } catch {
       // meta optional
     }
-    return { ok: true, dataBase64: buf.toString("base64"), name, type };
+    return { ok: true, dataBase64: buf.toString("base64"), name, type, record };
   } catch (err) {
     if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
       return { ok: false, missing: true };

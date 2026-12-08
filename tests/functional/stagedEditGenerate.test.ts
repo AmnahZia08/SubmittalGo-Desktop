@@ -48,7 +48,7 @@ describe("staged edit Generate preference", () => {
     const staged = await makePdfFile(5, "remount-staged.pdf");
     const regenerated = await makePdfFile(1, "fresh.pdf");
     await putFile(PREVIEW_EDIT_FILE_ID, staged);
-    markStagedPreviewEdit();
+    await markStagedPreviewEdit();
 
     const result = await buildCurrentSubmittalFile({
       hasStagedEdits: false,
@@ -58,12 +58,12 @@ describe("staged edit Generate preference", () => {
 
     expect(hasStagedPreviewEditFlag()).toBe(true);
     expect(await pdfPageCount(result)).toBe(5);
-    clearStagedPreviewEdit();
+    await clearStagedPreviewEdit();
   });
 
   it("falls back to the in-memory current file when IndexedDB staged id is missing", async () => {
     await deleteFile(PREVIEW_EDIT_FILE_ID);
-    clearStagedPreviewEdit();
+    await clearStagedPreviewEdit();
     const current = await makePdfFile(3, "memory.pdf");
     const regenerated = await makePdfFile(1, "fresh.pdf");
 
@@ -77,7 +77,7 @@ describe("staged edit Generate preference", () => {
   });
 
   it("regenerates when there are no staged edits and no session flag", async () => {
-    clearStagedPreviewEdit();
+    await clearStagedPreviewEdit();
     const staged = await makePdfFile(9, "stale.pdf");
     await putFile(PREVIEW_EDIT_FILE_ID, staged);
     const regenerated = await makePdfFile(2, "fresh.pdf");

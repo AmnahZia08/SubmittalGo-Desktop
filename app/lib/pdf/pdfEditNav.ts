@@ -1,17 +1,24 @@
+import {
+  deleteJsonDiskRecord,
+  isDiskStoreAvailable,
+  readJsonDiskRecord,
+  writeJsonDiskRecord,
+} from "../desktop/diskRecordStore";
+
 export const PDF_EDIT_CHANNEL = "sg-pdf-edit";
 
-/** IndexedDB id for the staged full-submittal preview when editing generated pages. */
+/** Disk / IndexedDB id for the staged full-submittal preview when editing generated pages. */
 export const PREVIEW_EDIT_FILE_ID = "sm-live-preview-edit";
 
-/** IndexedDB id for an optional user-uploaded document index PDF. */
+/** Disk / IndexedDB id for an optional user-uploaded document index PDF. */
 export const CUSTOM_INDEX_FILE_ID = "sm-custom-index";
 
 /**
  * Durable flag: full-preview edits were saved to PREVIEW_EDIT_FILE_ID.
- * Survives same-window remount and app quit/relaunch (localStorage).
- * Legacy sessionStorage values are migrated once on read.
+ * Browser: localStorage. Desktop: disk is required; localStorage is a sync cache.
  */
 export const STAGED_PREVIEW_FLAG_KEY = "sm_staged_preview_v1";
+const STAGED_FLAG_DISK_ID = "staged-flag";
 
 function readStagedFlag(): string | null {
   try {
@@ -29,9 +36,9 @@ function readStagedFlag(): string | null {
   return null;
 }
 
-export function markStagedPreviewEdit() {
+function writeStagedFlagLocal(value: "1") {
   try {
-    localStorage.setItem(STAGED_PREVIEW_FLAG_KEY, "1");
+    localStorage.setItem(STAGED_PREVIEW_FLAG_KEY, value);
   } catch {
     // ignore
   }
@@ -42,7 +49,7 @@ export function markStagedPreviewEdit() {
   }
 }
 
-export function clearStagedPreviewEdit() {
+function clearStagedFlagLocal() {
   try {
     localStorage.removeItem(STAGED_PREVIEW_FLAG_KEY);
   } catch {
@@ -52,6 +59,35 @@ export function clearStagedPreviewEdit() {
     sessionStorage.removeItem(STAGED_PREVIEW_FLAG_KEY);
   } catch {
     // ignore
+  }
+}
+
+/** Refresh localStorage staged flag from disk (or migrate local → disk). */
+export async function hydrateStagedPreviewFlagFromDisk() {
+  if (!isDiskStoreAvailable()) return;
+  const fromDisk = await readJsonDiskRecord(STAGED_FLAG_DISK_ID);
+  if (fromDisk != null) {
+    if (fromDisk === "1") writeStagedFlagLocal("1");
+    else clearStagedFlagLocal();
+    return;
+  }
+  const local = readStagedFlag();
+  if (local === "1") {
+    await writeJsonDiskRecord(STAGED_FLAG_DISK_ID, "1");
+  }
+}
+
+export async function markStagedPreviewEdit() {
+  writeStagedFlagLocal("1");
+  if (isDiskStoreAvailable()) {
+    await writeJsonDiskRecord(STAGED_FLAG_DISK_ID, "1");
+  }
+}
+
+export async function clearStagedPreviewEdit() {
+  clearStagedFlagLocal();
+  if (isDiskStoreAvailable()) {
+    await deleteJsonDiskRecord(STAGED_FLAG_DISK_ID);
   }
 }
 
