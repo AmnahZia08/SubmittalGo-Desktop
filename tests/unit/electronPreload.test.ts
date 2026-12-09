@@ -18,6 +18,8 @@ describe("electron preload bridge contract", () => {
       "readStoredFile",
       "deleteStoredFile",
       "listStoredFileIds",
+      "listStoredFiles",
+      "cleanupStoredFiles",
       "openPdf",
       "savePdf",
       "listSystemFonts",
@@ -26,6 +28,7 @@ describe("electron preload bridge contract", () => {
       "openExternal",
       "showItemInFolder",
       "closeWindow",
+      "desktop:confirm",
     ]) {
       expect(preload).toContain(method);
     }

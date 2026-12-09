@@ -1,3 +1,4 @@
+import { bytesToBase64 } from "@/app/lib/desktop/bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   addCompanyDocuments,
@@ -24,7 +25,8 @@ describe("companyDocuments desktop disk backing", () => {
     const api: DesktopApi = {
       isDesktop: true,
       getUserDataPath: vi.fn(async () => "/tmp"),
-      writeStoredFile: vi.fn(async ({ id, dataBase64, name, type, record }) => {
+      writeStoredFile: vi.fn(async ({ id, data, dataBase64: legacy, name, type, record }) => {
+        const dataBase64 = legacy ?? bytesToBase64(data!);
         store.set(id, {
           dataBase64,
           name: name || id,
@@ -102,5 +104,20 @@ describe("companyDocuments desktop disk backing", () => {
     await expect(
       addCompanyDocuments([await makePdfFile(1, "a.pdf")]),
     ).rejects.toThrow(/disk full/);
+  });
+
+  it("lists company documents without reading their PDF bytes", async () => {
+    const { installDesktopMock } = await import("../helpers/desktopMock");
+    const mock = installDesktopMock();
+    await addCompanyDocuments([await makePdfFile(2, "big-cert.pdf")]);
+    vi.mocked(mock.api.readStoredFile).mockClear();
+
+    const listed = await listCompanyDocuments();
+    expect(listed.map((d) => d.label)).toEqual(["Big Cert"]);
+    expect(mock.api.readStoredFile).not.toHaveBeenCalled();
+
+    const file = await loadCompanyDocument(listed[0]!.id);
+    expect(file.size).toBeGreaterThan(0);
+    expect(mock.api.readStoredFile).toHaveBeenCalledTimes(1);
   });
 });

@@ -44,6 +44,8 @@ contextBridge.exposeInMainWorld("submittalDesktop", {
   readStoredFile: (payload) => ipcRenderer.invoke("desktop:readStoredFile", payload),
   deleteStoredFile: (payload) => ipcRenderer.invoke("desktop:deleteStoredFile", payload),
   listStoredFileIds: () => ipcRenderer.invoke("desktop:listStoredFileIds"),
+  listStoredFiles: (payload) => ipcRenderer.invoke("desktop:listStoredFiles", payload),
+  cleanupStoredFiles: (payload) => ipcRenderer.invoke("desktop:cleanupStoredFiles", payload),
   openPdf: () => ipcRenderer.invoke("desktop:openPdf"),
   savePdf: (payload) => ipcRenderer.invoke("desktop:savePdf", payload),
   listSystemFonts: () => ipcRenderer.invoke("desktop:listSystemFonts"),
@@ -53,4 +55,5 @@ contextBridge.exposeInMainWorld("submittalDesktop", {
   showItemInFolder: (filePath) =>
     ipcRenderer.invoke("desktop:showItemInFolder", filePath),
   closeWindow: () => ipcRenderer.invoke("desktop:closeWindow"),
+  confirm: (payload) => ipcRenderer.invoke("desktop:confirm", payload),
 });

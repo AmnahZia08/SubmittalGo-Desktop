@@ -206,6 +206,86 @@ function createStorage(userDataDir) {
     return entries.filter((n) => n.endsWith(".bin")).map((n) => n.slice(0, -4));
   }
 
+  /**
+   * Metadata of every stored file whose id starts with `${prefix}.` — reads only
+   * the small .json sidecars, never the file bytes (fast listing of company docs).
+   */
+  async function listStoredFileMeta(prefix) {
+    const head = `${safeId(prefix)}.`;
+    let entries = [];
+    try {
+      entries = await withRetry(() => fs.readdir(filesDir));
+    } catch (err) {
+      if (errorCode(err) === "ENOENT") return [];
+      throw err;
+    }
+    const ids = entries
+      .filter((n) => n.endsWith(".bin") && n.startsWith(head))
+      .map((n) => n.slice(0, -4));
+    const out = [];
+    for (const id of ids) {
+      const { bin, meta } = filePaths(id);
+      let parsed = null;
+      try {
+        parsed = JSON.parse(await readFileWithRetry(meta, "utf8"));
+      } catch (err) {
+        if (errorCode(err) !== "ENOENT" && !(err instanceof SyntaxError)) throw err;
+      }
+      let size = 0;
+      try {
+        size = (await withRetry(() => fs.stat(bin))).size;
+      } catch (err) {
+        if (errorCode(err) === "ENOENT") continue; // deleted meanwhile
+        throw err;
+      }
+      out.push({
+        id,
+        name: parsed && typeof parsed.name === "string" && parsed.name ? parsed.name : id,
+        type: parsed && typeof parsed.type === "string" && parsed.type ? parsed.type : "application/octet-stream",
+        record:
+          parsed && parsed.record && typeof parsed.record === "object" && !Array.isArray(parsed.record)
+            ? parsed.record
+            : {},
+        size,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Delete stored files nothing refers to (see electron/cleanup.cjs).
+   * Files written after `olderThanMs` are kept — a file saved moments before its
+   * reference lands in state must never be mistaken for an orphan — except
+   * placed-stamp image copies when `includeRecentOverlayImages` is set.
+   */
+  async function cleanupOrphans({ olderThanMs, includeRecentOverlayImages = false }) {
+    const { findOrphanedStoredFiles } = require("./cleanup.cjs");
+    // Wait for queued writes so state and files on disk agree.
+    await queue.drain();
+    const ids = await listStoredFileIds();
+    const candidates = findOrphanedStoredFiles(ids, Object.fromEntries(state));
+    const deleted = [];
+    for (const id of candidates) {
+      const recentAllowed = includeRecentOverlayImages && id.startsWith("ovimg.");
+      if (!recentAllowed) {
+        try {
+          const { bin } = filePaths(id);
+          const { mtimeMs } = await withRetry(() => fs.stat(bin));
+          if (mtimeMs >= olderThanMs) continue;
+        } catch {
+          continue;
+        }
+      }
+      try {
+        await deleteStoredFile(id);
+        deleted.push(id);
+      } catch {
+        // Locked right now — try again next time.
+      }
+    }
+    return deleted;
+  }
+
   /* -------------------------------- state ------------------------------- */
 
   /** In-memory copy is authoritative; disk is written through in order. */
@@ -300,6 +380,8 @@ function createStorage(userDataDir) {
     readStoredFile,
     deleteStoredFile,
     listStoredFileIds,
+    listStoredFileMeta,
+    cleanupOrphans,
     loadStateSync,
     getStateSnapshot,
     setState,

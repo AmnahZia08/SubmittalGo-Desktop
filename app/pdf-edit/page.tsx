@@ -3,6 +3,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ImageAssetLibrary } from "../components/ImageAssetLibrary";
+import { imageObjectUrl } from "../lib/imageObjectUrl";
 import { PdfThumb, ensurePdfWorker } from "../components/PdfThumb";
 import { AuthChecking, useRequireSession } from "../lib/auth/useRequireSession";
 import { getFile, putFile } from "../lib/fileStore";
@@ -998,7 +999,7 @@ function PdfEditInner() {
                           <div className="pointer-events-none flex h-full w-full flex-col">
                             {/* eslint-disable-next-line @next/next/no-img-element */}
                             <img
-                              src={`data:${overlay.imageMime ?? "image/png"};base64,${overlay.imageBase64}`}
+                              src={imageObjectUrl(overlay.imageBase64, overlay.imageMime ?? "image/png")}
                               alt=""
                               draggable={false}
                               className="min-h-0 w-full flex-1 object-contain object-top"
@@ -1096,7 +1097,7 @@ function PdfEditInner() {
                     <div className="overflow-hidden rounded-md border border-[var(--sg-line)] bg-[repeating-conic-gradient(#eee_0%_25%,#fff_0%_50%)_50%/8px_8px] p-3">
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img
-                        src={`data:${selected.imageMime ?? "image/png"};base64,${selected.imageBase64}`}
+                        src={imageObjectUrl(selected.imageBase64 ?? "", selected.imageMime ?? "image/png")}
                         alt=""
                         className="mx-auto max-h-28 object-contain"
                       />

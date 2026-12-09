@@ -76,6 +76,20 @@ export function readState(key: string): string | null {
   }
 }
 
+/**
+ * Make sure a legacy browser-storage value (if any) has been moved into the
+ * desktop store before anything relies on the desktop store being complete.
+ */
+export async function ensureStateMigrated(key: string): Promise<void> {
+  const bridge = stateBridge();
+  if (!bridge || bridge.getState(key) != null) return;
+  const legacy = readLegacy(key);
+  if (legacy == null) return;
+  const res = await bridge.setState(key, legacy);
+  if (!res.ok) throw new Error(res.message || `Could not migrate ${key}.`);
+  clearLegacy(key);
+}
+
 /** Persist a value. Resolves once it is durable; rejects when it could not be saved. */
 export async function writeState(key: string, value: string): Promise<void> {
   const bridge = stateBridge();

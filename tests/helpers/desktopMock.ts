@@ -1,4 +1,12 @@
+import { bytesToBase64 } from "@/app/lib/desktop/bridge";
+import { createRequire } from "node:module";
+import path from "node:path";
 import { vi } from "vitest";
+
+const nodeRequire = createRequire(import.meta.url);
+const { findOrphanedStoredFiles } = nodeRequire(
+  path.resolve(__dirname, "../../electron/cleanup.cjs"),
+) as { findOrphanedStoredFiles: (ids: string[], state: Record<string, string>) => string[] };
 import type { DesktopApi } from "@/app/lib/desktop/bridge";
 
 export type DiskRow = {
@@ -33,7 +41,8 @@ export function installDesktopMock(opts?: {
       state.delete(key);
       return { ok: true };
     }),
-    writeStoredFile: vi.fn(async ({ id, dataBase64, name, type, record }) => {
+    writeStoredFile: vi.fn(async ({ id, data, dataBase64: legacy, name, type, record }) => {
+      const dataBase64 = legacy ?? bytesToBase64(data!);
       disk.set(id, {
         dataBase64,
         name: name || id,
@@ -57,6 +66,24 @@ export function installDesktopMock(opts?: {
       return { ok: true };
     }),
     listStoredFileIds: vi.fn(async () => ({ ok: true, ids: [...disk.keys()] })),
+    // Same rules as the main process (age guard not simulated).
+    cleanupStoredFiles: vi.fn(async () => {
+      const deleted: string[] = findOrphanedStoredFiles([...disk.keys()], Object.fromEntries(state));
+      for (const id of deleted) disk.delete(id);
+      return { ok: true, deleted };
+    }),
+    listStoredFiles: vi.fn(async ({ prefix }: { prefix: string }) => ({
+      ok: true,
+      files: [...disk.entries()]
+        .filter(([id]) => id.startsWith(`${prefix}.`))
+        .map(([id, row]) => ({
+          id,
+          name: row.name,
+          type: row.type,
+          record: row.record ?? {},
+          size: atob(row.dataBase64).length,
+        })),
+    })),
     openPdf: vi.fn(),
     savePdf: vi.fn(),
     listSystemFonts: vi.fn(),

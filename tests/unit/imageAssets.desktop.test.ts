@@ -1,3 +1,4 @@
+import { bytesToBase64 } from "@/app/lib/desktop/bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { listImageAssets, removeImageAsset } from "@/app/lib/imageAssets";
 import type { DesktopApi } from "@/app/lib/desktop/bridge";
@@ -19,7 +20,8 @@ describe("imageAssets desktop disk backing", () => {
     const api: DesktopApi = {
       isDesktop: true,
       getUserDataPath: vi.fn(async () => "/tmp"),
-      writeStoredFile: vi.fn(async ({ id, dataBase64, name, type, record }) => {
+      writeStoredFile: vi.fn(async ({ id, data, dataBase64: legacy, name, type, record }) => {
+        const dataBase64 = legacy ?? bytesToBase64(data!);
         store.set(id, {
           dataBase64,
           name: name || id,

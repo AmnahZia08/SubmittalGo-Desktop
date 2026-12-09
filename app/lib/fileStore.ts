@@ -1,8 +1,4 @@
-import {
-  base64ToFile,
-  fileToBase64,
-  getDesktopApi,
-} from "./desktop/bridge";
+import { getDesktopApi, storedResultBytes } from "./desktop/bridge";
 
 const DB_NAME = "submittal-maker";
 const DB_VERSION = 1;
@@ -10,9 +6,49 @@ const STORE_NAME = "files";
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
+/**
+ * In-memory cache of files this page has read or written (desktop), so the live
+ * preview does not re-read every attachment from disk on each rebuild. Safe
+ * because only this page writes these files while it is open; a full page load
+ * starts with an empty cache. Bounded by total bytes (least recently used out).
+ */
+const FILE_CACHE_MAX_BYTES = 256 * 1024 * 1024;
+const fileCache = new Map<string, File>();
+let fileCacheBytes = 0;
+
+function cacheGet(id: string): File | null {
+  const hit = fileCache.get(id);
+  if (!hit) return null;
+  // Refresh LRU position.
+  fileCache.delete(id);
+  fileCache.set(id, hit);
+  return hit;
+}
+
+function cacheDelete(id: string) {
+  const prev = fileCache.get(id);
+  if (!prev) return;
+  fileCacheBytes -= prev.size;
+  fileCache.delete(id);
+}
+
+function cacheSet(id: string, file: File) {
+  cacheDelete(id);
+  if (file.size > FILE_CACHE_MAX_BYTES / 2) return;
+  fileCache.set(id, file);
+  fileCacheBytes += file.size;
+  for (const [oldId, old] of fileCache) {
+    if (fileCacheBytes <= FILE_CACHE_MAX_BYTES) break;
+    fileCache.delete(oldId);
+    fileCacheBytes -= old.size;
+  }
+}
+
 /** Test helper: drop the cached connection after IndexedDB.deleteDatabase. */
 export function resetFileStoreForTests() {
   dbPromise = null;
+  fileCache.clear();
+  fileCacheBytes = 0;
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -113,16 +149,22 @@ export type StoredFile = {
 export async function putFile(id: string, file: File) {
   const desktop = getDesktopApi();
   if (desktop) {
-    const dataBase64 = await fileToBase64(file);
-    const written = await desktop.writeStoredFile({
-      id,
-      dataBase64,
-      name: file.name || `${id}.pdf`,
-      type: file.type || "application/pdf",
-    });
+    // Raw bytes over IPC — no base64 encoding on the UI thread.
+    const data = new Uint8Array(await file.arrayBuffer());
+    const name = file.name || `${id}.pdf`;
+    const type = file.type || "application/pdf";
+    cacheDelete(id);
+    const written = await desktop.writeStoredFile({ id, data, name, type });
     if (!written.ok) {
       throw new Error(written.message || "Failed to save file to disk.");
     }
+    // Cache the caller's own File when it already has a name/type, so a later
+    // getFile returns the same instance (no duplicate object with equal bytes
+    // that makes thumbnails and previews re-parse the PDF).
+    cacheSet(
+      id,
+      file.name && file.type ? file : new File([data], name, { type, lastModified: Date.now() }),
+    );
     return;
   }
   await putIdb(id, file);
@@ -146,15 +188,19 @@ export class StoredFileReadError extends Error {
 export async function getFile(id: string): Promise<File | null> {
   const desktop = getDesktopApi();
   if (desktop) {
+    const cached = cacheGet(id);
+    if (cached) return cached;
     let lastMessage: string | undefined;
     for (let attempt = 0; attempt < 3; attempt++) {
       const stored = await desktop.readStoredFile({ id });
-      if (stored.ok && stored.dataBase64 != null) {
-        return base64ToFile(
-          stored.dataBase64,
-          stored.name || `${id}.pdf`,
-          stored.type || "application/pdf",
-        );
+      const bytes = stored.ok ? storedResultBytes(stored) : null;
+      if (bytes) {
+        const file = new File([bytes], stored.name || `${id}.pdf`, {
+          type: stored.type || "application/pdf",
+          lastModified: Date.now(),
+        });
+        cacheSet(id, file);
+        return file;
       }
       if (stored.missing) {
         return migrateLegacyIdbFile(id);
@@ -208,6 +254,7 @@ export async function getFileRetry(
 export async function deleteFile(id: string) {
   const desktop = getDesktopApi();
   if (desktop) {
+    cacheDelete(id);
     const res = await desktop.deleteStoredFile({ id });
     if (!res.ok) throw new Error(res.message || "Failed to delete stored file.");
   }

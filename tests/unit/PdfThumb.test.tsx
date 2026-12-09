@@ -3,13 +3,14 @@ import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makePdfFile } from "../helpers/pdfFixtures";
 
-const docFilesSeen: { data: Uint8Array }[] = [];
+type DocFile = { url?: string; data?: Uint8Array };
+const docFilesSeen: DocFile[] = [];
 const onLoadErrorHandlers: Array<(() => void) | undefined> = [];
 
 vi.mock("@/app/components/ReactPdf", () => ({
   ensurePdfWorker: vi.fn(async () => undefined),
   ReactPdfDocument: (props: {
-    file: { data: Uint8Array };
+    file: DocFile;
     children?: React.ReactNode;
     onLoadError?: () => void;
     loading?: React.ReactNode;
@@ -25,12 +26,23 @@ vi.mock("@/app/components/ReactPdf", () => ({
 }));
 
 import { PdfThumb } from "@/app/components/PdfThumb";
+import { resetPdfDocumentParamsForTests } from "@/app/components/pdfDocumentSource";
+
+let urlCounter = 0;
 
 describe("PdfThumb", () => {
   let host: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
 
   beforeEach(() => {
+    resetPdfDocumentParamsForTests();
+    vi.stubGlobal(
+      "URL",
+      Object.assign(globalThis.URL, {
+        createObjectURL: vi.fn(() => `blob:mock-${++urlCounter}`),
+        revokeObjectURL: vi.fn(),
+      }),
+    );
     docFilesSeen.length = 0;
     onLoadErrorHandlers.length = 0;
     host = document.createElement("div");
@@ -108,7 +120,39 @@ describe("PdfThumb", () => {
     expect(host.querySelector('[data-testid="pdf-doc"]')).toBeTruthy();
   });
 
-  it("recovers from onLoadError by minting a fresh docFile slice from master", async () => {
+  it("gives pdf.js a reloadable blob URL, never a buffer it can detach", async () => {
+    const file = await makePdfFile(1, "url.pdf");
+    await act(async () => {
+      root.render(<PdfThumb file={file} width={80} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const docFile = docFilesSeen[docFilesSeen.length - 1]!;
+    expect(docFile.url).toMatch(/^blob:mock-/);
+    expect(docFile.data).toBeUndefined();
+  });
+
+  it("shares one blob URL between thumbnails of the same file (Custom pages)", async () => {
+    const file = await makePdfFile(3, "template.pdf");
+    await act(async () => {
+      root.render(
+        <>
+          <PdfThumb file={file} pageNumber={1} width={80} />
+          <PdfThumb file={file} pageNumber={2} width={80} />
+        </>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const urls = new Set(docFilesSeen.map((d) => d.url));
+    expect(urls.size).toBe(1);
+  });
+
+  it("recovers from onLoadError by retrying with a fresh param object", async () => {
     const file = await makePdfFile(1, "recover.pdf");
     await act(async () => {
       root.render(<PdfThumb file={file} width={80} />);
@@ -131,8 +175,55 @@ describe("PdfThumb", () => {
 
     const after = docFilesSeen[docFilesSeen.length - 1]!;
     expect(after).not.toBe(before);
-    expect(after.data).not.toBe(before.data);
-    expect(after.data.byteLength).toBe(before.data.byteLength);
+    expect(after.url?.startsWith(before.url!)).toBe(true);
     expect(host.textContent).not.toContain("Preview unavailable");
+  });
+
+  it("does not reload when given a different File with identical bytes", async () => {
+    const file = await makePdfFile(1, "same.pdf");
+    const copy = new File([await file.arrayBuffer()], "same.pdf", { type: "application/pdf" });
+
+    await act(async () => {
+      root.render(<PdfThumb file={file} width={80} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const firstDocFile = docFilesSeen[docFilesSeen.length - 1];
+    expect(firstDocFile).toBeTruthy();
+
+    await act(async () => {
+      root.render(<PdfThumb file={copy} width={80} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Same bytes → same Document file prop (no "equal to previous one" reload).
+    expect(docFilesSeen[docFilesSeen.length - 1]).toBe(firstDocFile);
+  });
+
+  it("reloads when the bytes actually change", async () => {
+    const file = await makePdfFile(1, "a.pdf", { label: "A" });
+    const edited = await makePdfFile(1, "a.pdf", { label: "Edited" });
+    await act(async () => {
+      root.render(<PdfThumb file={file} width={80} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const firstDocFile = docFilesSeen[docFilesSeen.length - 1];
+    await act(async () => {
+      root.render(<PdfThumb file={edited} width={80} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(docFilesSeen[docFilesSeen.length - 1]).not.toBe(firstDocFile);
   });
 });

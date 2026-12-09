@@ -294,18 +294,29 @@ function errorMessage(err, fallback) {
   return err instanceof Error && err.message ? err.message : fallback;
 }
 
+/** Raw bytes from IPC (Uint8Array/ArrayBuffer — no base64), or legacy base64. */
+function payloadBytes(data, dataBase64) {
+  if (data instanceof Uint8Array) {
+    return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (data instanceof ArrayBuffer) return Buffer.from(data);
+  if (typeof dataBase64 === "string") return Buffer.from(dataBase64, "base64");
+  return null;
+}
+
 ipcMain.handle("desktop:writeStoredFile", async (_event, payload) => {
-  const { id, dataBase64, name, type, record } = payload ?? {};
+  const { id, data, dataBase64, name, type, record } = payload ?? {};
   if (typeof id !== "string" || !id) {
     return { ok: false, message: "Missing file id." };
   }
-  if (typeof dataBase64 !== "string") {
+  const bytes = payloadBytes(data, dataBase64);
+  if (!bytes) {
     return { ok: false, message: "Missing file data." };
   }
   try {
     await getStorage().writeStoredFile({
       id,
-      data: Buffer.from(dataBase64, "base64"),
+      data: bytes,
       name,
       type,
       record,
@@ -328,9 +339,10 @@ ipcMain.handle("desktop:readStoredFile", async (_event, payload) => {
       if (!result.missing) console.error("[storage] read failed", id, result.message);
       return result;
     }
+    // Raw bytes: Electron IPC structured-clones them (no base64 inflation/encoding).
     return {
       ok: true,
-      dataBase64: result.data.toString("base64"),
+      data: new Uint8Array(result.data.buffer, result.data.byteOffset, result.data.byteLength),
       name: result.name,
       type: result.type,
       record: result.record,
@@ -352,6 +364,45 @@ ipcMain.handle("desktop:deleteStoredFile", async (_event, payload) => {
   } catch (err) {
     console.error("[storage] delete failed", id, err);
     return { ok: false, message: errorMessage(err, "Failed to delete stored file.") };
+  }
+});
+
+ipcMain.handle("desktop:listStoredFiles", async (_event, payload) => {
+  const { prefix } = payload ?? {};
+  if (typeof prefix !== "string" || !prefix) {
+    return { ok: false, files: [], message: "Missing prefix." };
+  }
+  try {
+    return { ok: true, files: await getStorage().listStoredFileMeta(prefix) };
+  } catch (err) {
+    return { ok: false, files: [], message: errorMessage(err, "Failed to list stored files.") };
+  }
+});
+
+/** When this app session started; startup cleanup never deletes newer files. */
+const APP_STARTED_AT = Date.now();
+let startupCleanupDone = false;
+
+/**
+ * Remove stored files nothing refers to. The renderer calls this after it has
+ * migrated legacy browser-storage state, so references are complete.
+ *   reason "startup": once per app session, only files older than app start.
+ *   reason "new-submittal": also removes this session's unused stamp copies.
+ */
+ipcMain.handle("desktop:cleanupStoredFiles", async (_event, payload) => {
+  const reason = payload && payload.reason === "new-submittal" ? "new-submittal" : "startup";
+  if (reason === "startup" && startupCleanupDone) return { ok: true, deleted: [] };
+  try {
+    const deleted = await getStorage().cleanupOrphans({
+      olderThanMs: APP_STARTED_AT,
+      includeRecentOverlayImages: reason === "new-submittal",
+    });
+    if (reason === "startup") startupCleanupDone = true;
+    if (deleted.length > 0) console.log(`[storage] removed ${deleted.length} unused file(s)`);
+    return { ok: true, deleted };
+  } catch (err) {
+    console.error("[storage] cleanup failed", err);
+    return { ok: false, deleted: [], message: errorMessage(err, "Cleanup failed.") };
   }
 });
 
@@ -511,6 +562,34 @@ ipcMain.handle("desktop:showItemInFolder", async (_event, filePath) => {
     return { ok: true };
   }
   return { ok: false };
+});
+
+/**
+ * Native confirm dialog with the Submittal Go (SW) icon. `window.confirm` in
+ * Electron shows Electron's own icon instead of the app's.
+ */
+ipcMain.handle("desktop:confirm", async (event, payload) => {
+  const { title, message, detail, confirmLabel, cancelLabel } = payload ?? {};
+  const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow ?? undefined;
+  const icon = fsSync.existsSync(ICON_PNG) ? nativeImage.createFromPath(ICON_PNG) : undefined;
+  const options = {
+    type: "question",
+    title: typeof title === "string" && title ? title : "Submittal Go",
+    message: typeof message === "string" ? message : "",
+    detail: typeof detail === "string" && detail ? detail : undefined,
+    buttons: [
+      typeof cancelLabel === "string" && cancelLabel ? cancelLabel : "Cancel",
+      typeof confirmLabel === "string" && confirmLabel ? confirmLabel : "OK",
+    ],
+    defaultId: 1,
+    cancelId: 0,
+    noLink: true,
+    ...(icon && !icon.isEmpty() ? { icon } : {}),
+  };
+  const result = win
+    ? await dialog.showMessageBox(win, options)
+    : await dialog.showMessageBox(options);
+  return { ok: true, confirmed: result.response === 1 };
 });
 
 /** Close the sender window when it is a child edit window (not the main app). */

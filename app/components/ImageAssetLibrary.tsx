@@ -1,10 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { imageObjectUrl } from "../lib/imageObjectUrl";
 import { TrashIcon } from "./ActionIcons";
 import {
   addImageAssets,
-  assetDataUrl,
   listImageAssets,
   removeImageAsset,
   type ImageAsset,
@@ -143,7 +143,7 @@ export function ImageAssetLibrary({ kind, title, onSelect, disabled = false }: P
                 >
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
-                    src={assetDataUrl(asset)}
+                    src={imageObjectUrl(asset.dataBase64, asset.mimeType)}
                     alt={asset.name}
                     className="max-h-full max-w-full object-contain"
                     draggable={false}

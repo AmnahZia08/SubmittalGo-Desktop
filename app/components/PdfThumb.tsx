@@ -2,6 +2,12 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getPdfBytes } from "../lib/pdf/pdfBytes";
+import {
+  acquirePdfDocumentParam,
+  canUseBlobUrls,
+  pdfDocumentParam,
+  retryPdfDocumentParam,
+} from "./pdfDocumentSource";
 import { ReactPdfDocument, ReactPdfPage, ensurePdfWorker } from "./ReactPdf";
 
 export { ensurePdfWorker } from "./ReactPdf";
@@ -22,18 +28,30 @@ type PdfThumbProps = {
 type PdfSource = {
   /** Browser File this source was built from (identity for reorder / skip-reload). */
   file: File;
-  /**
-   * Master bytes — never pass this Uint8Array to pdf.js (it may transfer/detach).
-   * Always `.slice()` a worker copy into `docFile`.
-   */
+  /** Bytes of the shown PDF (read-only; used to detect identical replacements). */
   master: Uint8Array;
+  /** The Blob pdf.js loads from (stays the first File when bytes are unchanged). */
+  urlFile: Blob;
   /**
-   * Stable `{ data }` object reference for `<Document file={docFile} />`.
-   * Must not be recreated every render — that makes react-pdf reload and hit a
-   * detached buffer after the first successful parse.
+   * Stable value for `<Document file={docFile} />`: a `{ url }` (blob: URL) that
+   * pdf.js can reload any number of times. A `{ data }` buffer would be detached
+   * by the pdf.js worker after the first load and fail on any reload.
    */
-  docFile: { data: Uint8Array };
+  docFile: { url: string } | { data: Uint8Array };
 };
+
+function docFileFor(urlFile: Blob, master: Uint8Array): PdfSource["docFile"] {
+  // Fallback (no blob URLs, e.g. some test environments): disposable copy.
+  return canUseBlobUrls() ? pdfDocumentParam(urlFile) : { data: master.slice() };
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 /**
  * Client-side first-page (or any page) PDF thumbnail via react-pdf / pdf.js.
@@ -74,12 +92,18 @@ export function PdfThumb({
     void getPdfBytes(file)
       .then((bytes) => {
         if (cancelled) return;
-        // Keep a master copy; hand pdf.js only a disposable slice via docFile.
-        const master = bytes.slice();
+        // A different File with identical bytes (e.g. re-read from storage after
+        // a save): keep the rendered page instead of re-parsing the same PDF.
+        const current = sourceRef.current;
+        if (current && sameBytes(current.master, bytes)) {
+          setSource({ ...current, file });
+          return;
+        }
         setSource({
           file,
-          master,
-          docFile: { data: master.slice() },
+          master: bytes,
+          urlFile: file,
+          docFile: docFileFor(file, bytes),
         });
       })
       .catch(() => {
@@ -90,6 +114,13 @@ export function PdfThumb({
     };
   }, [file]);
 
+  // Keep the blob: URL alive while this thumbnail shows it.
+  const urlFile = source?.urlFile ?? null;
+  useEffect(() => {
+    if (!urlFile || !canUseBlobUrls()) return;
+    return acquirePdfDocumentParam(urlFile);
+  }, [urlFile]);
+
   const recoverDetachedBuffer = useCallback(() => {
     const current = sourceRef.current;
     if (!current || recoverAttemptsRef.current >= 2) {
@@ -97,11 +128,12 @@ export function PdfThumb({
       return;
     }
     recoverAttemptsRef.current += 1;
-    // pdf.js detached the previous worker copy — mint a fresh one from master.
+    // Retry the load with a fresh param object (same bytes).
     setSource({
-      file: current.file,
-      master: current.master,
-      docFile: { data: current.master.slice() },
+      ...current,
+      docFile: canUseBlobUrls()
+        ? retryPdfDocumentParam(current.urlFile)
+        : { data: current.master.slice() },
     });
     setFailed(false);
   }, []);

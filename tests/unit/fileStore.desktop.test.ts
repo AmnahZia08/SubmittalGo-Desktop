@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { deleteFile, getFile, putFile } from "@/app/lib/fileStore";
-import { fileToBase64, type DesktopApi } from "@/app/lib/desktop/bridge";
+import { deleteFile, getFile, putFile, resetFileStoreForTests } from "@/app/lib/fileStore";
+import { bytesToBase64, fileToBase64, type DesktopApi } from "@/app/lib/desktop/bridge";
 import { makePdfFile } from "../helpers/pdfFixtures";
 
 describe("fileStore desktop disk backing", () => {
@@ -12,7 +12,8 @@ describe("fileStore desktop disk backing", () => {
     const api: DesktopApi = {
       isDesktop: true,
       getUserDataPath: vi.fn(async () => "/tmp"),
-      writeStoredFile: vi.fn(async ({ id, dataBase64, name, type }) => {
+      writeStoredFile: vi.fn(async ({ id, data, dataBase64: legacy, name, type }) => {
+        const dataBase64 = legacy ?? bytesToBase64(data!);
         store.set(id, {
           dataBase64,
           name: name || `${id}.pdf`,
@@ -54,10 +55,37 @@ describe("fileStore desktop disk backing", () => {
     expect(disk.has("sm-live-preview-edit")).toBe(true);
     expect(disk.get("sm-live-preview-edit")!.dataBase64).toBe(await fileToBase64(file));
 
+    // Same page: served from the in-memory cache, no disk round-trip.
+    const cached = await getFile("sm-live-preview-edit");
+    expect(cached!.size).toBe(file.size);
+    expect(api.readStoredFile).not.toHaveBeenCalled();
+
+    // Fresh page load (empty cache): read from disk as raw bytes.
+    resetFileStoreForTests();
     const loaded = await getFile("sm-live-preview-edit");
     expect(loaded).not.toBeNull();
     expect(loaded!.size).toBe(file.size);
     expect(api.readStoredFile).toHaveBeenCalledWith({ id: "sm-live-preview-edit" });
+  });
+
+  it("sends raw bytes (not base64) to the main process", async () => {
+    const disk = new Map<string, { dataBase64: string; name: string; type: string }>();
+    const api = mockDesktop(disk);
+    await putFile("raw", await makePdfFile(1, "raw.pdf"));
+    const payload = vi.mocked(api.writeStoredFile).mock.calls[0]![0];
+    expect(payload.data).toBeInstanceOf(Uint8Array);
+    expect(payload.dataBase64).toBeUndefined();
+  });
+
+  it("reads each attachment from disk once across repeated preview rebuilds", async () => {
+    const { installDesktopMock } = await import("../helpers/desktopMock");
+    const mock = installDesktopMock();
+    await putFile("att", await makePdfFile(3, "att.pdf"));
+    resetFileStoreForTests();
+    for (let i = 0; i < 5; i++) expect(await getFile("att")).not.toBeNull();
+    expect(mock.api.readStoredFile).toHaveBeenCalledTimes(1);
+    await deleteFile("att");
+    expect(await getFile("att")).toBeNull();
   });
 
   it("loads from disk when IndexedDB no longer has the file", async () => {
@@ -110,6 +138,7 @@ describe("fileStore desktop disk backing", () => {
     const { StoredFileReadError } = await import("@/app/lib/fileStore");
     const mock = installDesktopMock();
     await putFile("locked", await makePdfFile(1, "locked.pdf"));
+    resetFileStoreForTests();
     mock.failNextReads("locked", 50);
     await expect(getFile("locked")).rejects.toBeInstanceOf(StoredFileReadError);
   });
@@ -118,6 +147,7 @@ describe("fileStore desktop disk backing", () => {
     const { installDesktopMock } = await import("../helpers/desktopMock");
     const mock = installDesktopMock();
     await putFile("blip", await makePdfFile(2, "blip.pdf"));
+    resetFileStoreForTests();
     mock.failNextReads("blip", 2);
     const file = await getFile("blip");
     expect(file).not.toBeNull();

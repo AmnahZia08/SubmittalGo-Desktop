@@ -6,6 +6,11 @@ import { deleteFile, getFile, putFile } from "../lib/fileStore";
 import type { AttachmentRow, ProjectDetailRow } from "../lib/pdf/generateSubmittalPdf";
 import { buildSubmittalWithEdits } from "../lib/pdf/submittalWithEdits";
 import { readState, removeState, writeStateSoon } from "../lib/durableState";
+import { confirmDialog } from "../lib/desktop/bridge";
+import {
+  cleanupUnusedStoredFiles,
+  clearSubmittalWorkspace,
+} from "../lib/submittalWorkspace";
 import { compressPdfUnderMaxBytes } from "../lib/pdf/compressPdf";
 import { persistCustomSubmittalFromFile } from "../lib/customSubmittalStore";
 import { asPdfFile, mergeSelectedFiles, removePdfPages } from "../lib/pdf/pdfFiles";
@@ -72,6 +77,9 @@ function SubmittalMakerInner() {
   const [customIndexFile, setCustomIndexFile] = useState<File | null>(null);
   const customIndexInputId = useId();
   const [previewEditTick, setPreviewEditTick] = useState(0);
+  const [isClearing, setIsClearing] = useState(false);
+  /** File name of the submittal just generated (shows the "start new?" prompt). */
+  const [generatedName, setGeneratedName] = useState<string | null>(null);
   const previewRef = useRef<SubmittalLivePreviewHandle>(null);
   const [projectDetails, setProjectDetails] = useState<ProjectDetailRowState[]>([
     newDetailRow(),
@@ -82,6 +90,8 @@ function SubmittalMakerInner() {
     setProjectDetails(parseProjectDetails(readState(PROJECT_DETAILS_STORAGE_KEY)));
     setCustomIndexMeta(parseCustomIndexMeta(readState(CUSTOM_INDEX_STORAGE_KEY)));
     setHydrated(true);
+    // Remove files nothing refers to any more (once per app session; desktop only).
+    void cleanupUnusedStoredFiles("startup");
   }, []);
 
   useEffect(() => {
@@ -194,6 +204,43 @@ function SubmittalMakerInner() {
     }
     router.replace("/submittal-go", { scroll: false });
   }, [searchParams, router]);
+
+  async function startNewSubmittal() {
+    const ok = await confirmDialog({
+      title: "Start new submittal",
+      message: "Start a new submittal?",
+      detail:
+        "This clears the project details, attachments, document index and all page edits (stamps, signatures, text). Your signature/stamp library and company documents are kept.\n\nGenerate first if you need a copy of the current submittal.",
+      confirmLabel: "Start new",
+      cancelLabel: "Cancel",
+    });
+    if (!ok) return;
+    setIsClearing(true);
+    try {
+      const emptyDetails = [newDetailRow()];
+      await clearSubmittalWorkspace({
+        attachmentIds: attachments.map((row) => row.id),
+        emptyProjectDetailsJson: JSON.stringify(emptyDetails),
+      });
+      resetAddAttachmentForm();
+      setAttachments([]);
+      setProjectDetails(emptyDetails);
+      setCustomIndexMeta(null);
+      setCustomIndexFile(null);
+      setThumbRevisions({});
+      setGeneratedName(null);
+      setPreviewEditTick((n) => n + 1);
+    } catch (err) {
+      console.error("[submittal] start new failed", err);
+      window.alert(
+        err instanceof Error && err.message
+          ? `Could not start a new submittal: ${err.message}`
+          : "Could not start a new submittal. Please try again.",
+      );
+    } finally {
+      setIsClearing(false);
+    }
+  }
 
   function editAttachment(row: AttachmentRow) {
     if (row.status !== "attached") return;
@@ -391,7 +438,41 @@ function SubmittalMakerInner() {
               Fill in project details, add attachments, then generate the PDF.
             </p>
           </div>
+          <button
+            type="button"
+            disabled={isGenerating || isOpeningCustom || isClearing}
+            onClick={() => void startNewSubmittal()}
+            className="sg-btn sg-btn-secondary"
+          >
+            {isClearing ? "Clearing…" : "Start new submittal"}
+          </button>
         </div>
+
+        {generatedName ? (
+          <div className="sg-panel flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm">
+              <span className="font-semibold">{generatedName}</span> was generated. Start a
+              new submittal, or keep editing this one?
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                className="sg-btn sg-btn-ghost"
+                onClick={() => setGeneratedName(null)}
+              >
+                Keep editing
+              </button>
+              <button
+                type="button"
+                className="sg-btn sg-btn-primary"
+                disabled={isClearing}
+                onClick={() => void startNewSubmittal()}
+              >
+                Start new submittal
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         <div className="sg-panel">
           <h2 className="sg-section-title">Project details</h2>
@@ -588,7 +669,7 @@ function SubmittalMakerInner() {
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-end">
           <button
             type="button"
-            disabled={isGenerating || isOpeningCustom}
+            disabled={isGenerating || isOpeningCustom || isClearing}
             onClick={() => void openInCustom()}
             className="sg-btn sg-btn-secondary"
           >
@@ -596,7 +677,7 @@ function SubmittalMakerInner() {
           </button>
           <button
             type="button"
-            disabled={isGenerating || isOpeningCustom}
+            disabled={isGenerating || isOpeningCustom || isClearing}
             onClick={async () => {
               try {
                 setIsGenerating(true);
@@ -617,6 +698,7 @@ function SubmittalMakerInner() {
                 a.click();
                 a.remove();
                 window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+                setGeneratedName(outFile.name);
               } catch (err) {
                 console.error("[submittal] generate failed", err);
                 window.alert(

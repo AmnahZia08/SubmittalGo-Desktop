@@ -8,11 +8,10 @@
 import {
   deleteDiskRecord,
   isDiskStoreAvailable,
-  listDiskRecords,
+  listDiskRecordMeta,
   readDiskRecord,
   writeDiskRecord,
 } from "./desktop/diskRecordStore";
-import { fileToBase64 } from "./desktop/bridge";
 import { compressPdfUnderMaxBytes } from "./pdf/compressPdf";
 
 const COMPANY_DISK_PREFIX = "cd";
@@ -209,11 +208,10 @@ function metaFromDiskRow(row: {
 async function persistCompanyRecordToDisk(
   record: CompanyDocumentRecord,
 ): Promise<void> {
-  const dataBase64 = await fileToBase64(record.file);
   await writeDiskRecord({
     prefix: COMPANY_DISK_PREFIX,
     id: record.id,
-    dataBase64,
+    data: new Uint8Array(await record.file.arrayBuffer()),
     name: record.fileName,
     type: "application/pdf",
     record: {
@@ -226,7 +224,8 @@ async function persistCompanyRecordToDisk(
 }
 
 async function listCompanyMetaFromDisk(): Promise<CompanyDocument[]> {
-  const rows = await listDiskRecords(COMPANY_DISK_PREFIX);
+  // Names/labels only — never read every PDF just to show the list.
+  const rows = await listDiskRecordMeta(COMPANY_DISK_PREFIX);
   const out: CompanyDocument[] = [];
   for (const row of rows) {
     const meta = metaFromDiskRow(row);
@@ -290,10 +289,7 @@ export async function loadCompanyDocument(id: string): Promise<File> {
         : row.name || "document.pdf";
     const addedAt =
       typeof row.record.addedAt === "number" ? row.record.addedAt : Date.now();
-    const binary = atob(row.dataBase64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return new File([bytes], fileName, {
+    return new File([row.data], fileName, {
       type: "application/pdf",
       lastModified: addedAt,
     });

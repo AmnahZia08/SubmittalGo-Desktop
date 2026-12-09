@@ -1,3 +1,4 @@
+import { bytesToBase64 } from "@/app/lib/desktop/bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   deleteDiskRecord,
@@ -29,7 +30,7 @@ describe("diskRecordStore", () => {
       getUserDataPath: vi.fn(),
       writeStoredFile: vi.fn(async (p) => {
         store.set(p.id, {
-          dataBase64: p.dataBase64,
+          dataBase64: p.dataBase64 ?? bytesToBase64(p.data!),
           name: p.name || p.id,
           type: p.type || "application/octet-stream",
           record: p.record,

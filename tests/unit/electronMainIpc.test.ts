@@ -32,9 +32,9 @@ function loadMain(userData: string) {
       handle: (name: string, fn: Handler) => handlers.set(name, fn),
       on: (name: string, fn: Handler) => listeners.set(name, fn),
     },
-    dialog: {},
+    dialog: { showMessageBox: vi.fn(async () => ({ response: 1 })) },
     shell: {},
-    nativeImage: {},
+    nativeImage: { createFromPath: vi.fn((p: string) => ({ isEmpty: () => false, path: p })) },
     utilityProcess: {},
     session: { defaultSession: { flushStorageData: vi.fn(async () => undefined) } },
   };
@@ -75,12 +75,22 @@ describe("electron/main.cjs IPC wiring", () => {
     expect(
       await write({}, { id: "a1", dataBase64: Buffer.from("pdf").toString("base64"), name: "a.pdf" }),
     ).toEqual({ ok: true });
-    const got = (await read({}, { id: "a1" })) as { ok: boolean; dataBase64: string; name: string };
+    const got = (await read({}, { id: "a1" })) as { ok: boolean; data: Uint8Array; name: string };
     expect(got.ok).toBe(true);
-    expect(Buffer.from(got.dataBase64, "base64").toString()).toBe("pdf");
+    expect(got.data).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(got.data).toString()).toBe("pdf");
     expect(got.name).toBe("a.pdf");
     expect(await read({}, { id: "missing" })).toEqual({ ok: false, missing: true });
     expect(await handlers.get("desktop:listStoredFileIds")!({})).toEqual({ ok: true, ids: ["a1"] });
+
+    // Raw binary writes (no base64) and metadata-only listing by prefix.
+    expect(
+      await write({}, { id: "cd.doc1", data: new Uint8Array([1, 2, 3]), name: "Doc.pdf", record: { label: "Doc" } }),
+    ).toEqual({ ok: true });
+    expect(await handlers.get("desktop:listStoredFiles")!({}, { prefix: "cd" })).toEqual({
+      ok: true,
+      files: [{ id: "cd.doc1", name: "Doc.pdf", type: "application/pdf", record: { label: "Doc" }, size: 3 }],
+    });
   });
 
   it("serves a synchronous state snapshot and persists state writes", async () => {
@@ -113,5 +123,25 @@ describe("electron/main.cjs IPC wiring", () => {
     const preventAgain = vi.fn();
     appEvents.get("before-quit")!({ preventDefault: preventAgain });
     expect(preventAgain).not.toHaveBeenCalled();
+  });
+
+  it("shows a native confirm dialog with the Submittal Go icon", async () => {
+    const { handlers, electronStub } = loadMain(dir);
+    const confirm = handlers.get("desktop:confirm")!;
+    const sender = {};
+    expect(
+      await confirm({ sender }, { message: "Start a new submittal?", confirmLabel: "Start new" }),
+    ).toEqual({ ok: true, confirmed: true });
+    const options = (electronStub.dialog.showMessageBox as ReturnType<typeof vi.fn>).mock.calls[0]!.at(-1) as {
+      icon: { path: string };
+      buttons: string[];
+      cancelId: number;
+    };
+    expect(options.icon.path).toMatch(/electron[\\/]assets[\\/]icon\.png$/);
+    expect(options.buttons).toEqual(["Cancel", "Start new"]);
+    expect(options.cancelId).toBe(0);
+
+    (electronStub.dialog.showMessageBox as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ response: 0 });
+    expect(await confirm({ sender }, { message: "x" })).toEqual({ ok: true, confirmed: false });
   });
 });
