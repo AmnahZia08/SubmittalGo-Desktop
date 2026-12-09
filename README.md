@@ -41,11 +41,23 @@ npm run dev:web
 | Path | Role |
 |------|------|
 | `electron/main.cjs` | Electron main process + IPC |
+| `electron/storage.cjs` | Durable storage: atomic writes, Windows lock retries, app state |
 | `electron/preload.cjs` | Secure `window.submittalDesktop` bridge |
 | `app/` | Next.js UI (ported from Submittal Go) |
 | `app/lib/desktop/bridge.ts` | Typed desktop API helpers |
 | `app/pdf-edit/page.tsx` | PDF editor (desktop-enhanced) |
-| IndexedDB company docs | User-added PDFs (survive app updates) |
+| `app/lib/durableState.ts` | Form, attachments list and page-edit state (stored under userData) |
+| `app/lib/pdf/previewOverlayLayer.ts` | Edits on generated pages, re-applied on every build |
+
+## Where data is stored (desktop)
+
+Everything lives under the app's userData folder (`%APPDATA%\Submittal Go` on Windows,
+`~/Library/Application Support/Submittal Go` on macOS), never in browser storage:
+
+- `stored-files/` — attachments, custom documents, company documents, signatures/stamps
+- `state/` — form fields, attachment list, custom submittal pages, page edits
+
+Writes are atomic and the app waits for pending writes before quitting.
 
 ## Packaging (local)
 

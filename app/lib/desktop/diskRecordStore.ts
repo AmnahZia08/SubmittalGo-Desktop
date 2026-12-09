@@ -54,8 +54,19 @@ export async function readDiskRecord(prefix: string, id: string): Promise<{
 } | null> {
   const desktop = getDesktopApi();
   if (!desktop) return null;
-  const stored = await desktop.readStoredFile({ id: diskRecordId(prefix, id) });
-  if (!stored.ok || !stored.dataBase64) return null;
+  const storedId = diskRecordId(prefix, id);
+  let stored = await desktop.readStoredFile({ id: storedId });
+  // A locked/unreadable record is not "missing": retry, then fail loudly so callers
+  // never drop a stamp/document because of a transient Windows file lock.
+  for (let attempt = 0; !stored.ok && !stored.missing && attempt < 2; attempt++) {
+    await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+    stored = await desktop.readStoredFile({ id: storedId });
+  }
+  if (!stored.ok) {
+    if (stored.missing) return null;
+    throw new Error(stored.message || `Could not read "${storedId}" from disk storage.`);
+  }
+  if (stored.dataBase64 == null) return null;
   return {
     dataBase64: stored.dataBase64,
     name: stored.name || id,
@@ -71,7 +82,8 @@ export async function deleteDiskRecord(
 ): Promise<void> {
   const desktop = getDesktopApi();
   if (!desktop) return;
-  await desktop.deleteStoredFile({ id: diskRecordId(prefix, id) });
+  const res = await desktop.deleteStoredFile({ id: diskRecordId(prefix, id) });
+  if (!res.ok) throw new Error(res.message || "Failed to delete from disk storage.");
 }
 
 export async function listDiskRecords(prefix: string): Promise<
@@ -106,7 +118,11 @@ export async function listDiskRecords(prefix: string): Promise<
   return out;
 }
 
-/** Prefix for small JSON/text metadata (overlay layer, staged flag, …). */
+/**
+ * Prefix for small JSON/text metadata written by 0.1.4 (overlay layer, staged flag).
+ * New builds keep JSON state in app/lib/durableState.ts; these helpers remain for
+ * migrating that legacy data.
+ */
 export const META_DISK_PREFIX = "meta";
 
 export function utf8ToBase64(text: string): string {

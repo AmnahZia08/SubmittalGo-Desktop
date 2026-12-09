@@ -11,6 +11,14 @@ export type DesktopPdfFile = {
 export type DesktopApi = {
   isDesktop: true;
   getUserDataPath: () => Promise<string>;
+  /**
+   * Durable JSON app state under userData/state (origin-independent).
+   * Reads are synchronous from a per-page snapshot; writes persist in order.
+   * Optional so older preloads / test doubles fall back to localStorage.
+   */
+  getState?: (key: string) => string | null;
+  setState?: (key: string, value: string) => Promise<{ ok: boolean; message?: string }>;
+  removeState?: (key: string) => Promise<{ ok: boolean; message?: string }>;
   /** Disk-backed blob store under userData (reliable on Windows vs IndexedDB). */
   writeStoredFile: (payload: {
     id: string;

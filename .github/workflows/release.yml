@@ -48,6 +48,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Storage/persistence tests run on each target OS (Windows file locking
+      # differs from macOS) before any installer is built.
+      - name: Run tests
+        run: npm test
+
       - name: Generate Windows icon
         if: runner.os == 'Windows'
         run: npm run icons:win

@@ -106,8 +106,9 @@ export type StoredFile = {
 };
 
 /**
- * Persist a PDF/blob. On Electron, writes disk under userData first (required),
- * then best-effort IndexedDB. Browser builds use IndexedDB only.
+ * Persist a PDF/blob. On Electron, disk under userData is the only store (the
+ * main process writes atomically and retries Windows file locks). Browser builds
+ * use IndexedDB.
  */
 export async function putFile(id: string, file: File) {
   const desktop = getDesktopApi();
@@ -122,32 +123,46 @@ export async function putFile(id: string, file: File) {
     if (!written.ok) {
       throw new Error(written.message || "Failed to save file to disk.");
     }
-    try {
-      await putIdb(id, file);
-    } catch {
-      // Disk is source of truth on desktop; IndexedDB is optional cache.
-    }
     return;
   }
   await putIdb(id, file);
 }
 
-/** Read a stored file. Desktop prefers disk, then IndexedDB fallback. */
+/** Thrown when a stored file exists but could not be read (not the same as missing). */
+export class StoredFileReadError extends Error {
+  constructor(id: string, message?: string) {
+    super(message || `Could not read stored file "${id}".`);
+    this.name = "StoredFileReadError";
+  }
+}
+
+/**
+ * Read a stored file.
+ * Desktop: disk. Returns null only when the file truly does not exist (after a
+ * one-time look in legacy IndexedDB, migrating any hit to disk). A read failure
+ * (locked/unreadable file) throws StoredFileReadError so callers never treat a
+ * transient error as "deleted".
+ */
 export async function getFile(id: string): Promise<File | null> {
   const desktop = getDesktopApi();
   if (desktop) {
-    try {
+    let lastMessage: string | undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
       const stored = await desktop.readStoredFile({ id });
-      if (stored.ok && stored.dataBase64) {
+      if (stored.ok && stored.dataBase64 != null) {
         return base64ToFile(
           stored.dataBase64,
           stored.name || `${id}.pdf`,
           stored.type || "application/pdf",
         );
       }
-    } catch {
-      // Fall through to IndexedDB.
+      if (stored.missing) {
+        return migrateLegacyIdbFile(id);
+      }
+      lastMessage = stored.message;
+      await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
     }
+    throw new StoredFileReadError(id, lastMessage);
   }
   try {
     return await getIdb(id);
@@ -156,22 +171,35 @@ export async function getFile(id: string): Promise<File | null> {
   }
 }
 
-/** Retry get for reads right after a put (IndexedDB races; disk is usually immediate). */
+/** Pre-0.1.3 desktop builds kept files in IndexedDB only — move them to disk once. */
+async function migrateLegacyIdbFile(id: string): Promise<File | null> {
+  let legacy: File | null = null;
+  try {
+    legacy = await getIdb(id);
+  } catch {
+    return null;
+  }
+  if (!legacy) return null;
+  try {
+    await putFile(id, legacy);
+    await deleteIdb(id).catch(() => undefined);
+  } catch {
+    // Keep serving the legacy copy; migration retries next read.
+  }
+  return legacy;
+}
+
+/** Retry get for reads right after a put (IndexedDB races in the browser build). */
 export async function getFileRetry(
   id: string,
   attempts = 6,
   delayMs = 40,
 ): Promise<File | null> {
-  const desktop = getDesktopApi();
-  // Disk-backed reads should succeed on the first try; keep a couple of retries
-  // for transient FS locks on Windows.
-  const tries = desktop ? Math.max(attempts, 8) : attempts;
-  const delay = desktop ? Math.max(delayMs, 50) : delayMs;
-  for (let i = 0; i < tries; i++) {
+  for (let i = 0; i < attempts; i++) {
     const file = await getFile(id);
     if (file) return file;
-    if (i < tries - 1) {
-      await new Promise((r) => window.setTimeout(r, delay * (i + 1)));
+    if (i < attempts - 1) {
+      await new Promise((r) => setTimeout(r, delayMs * (i + 1)));
     }
   }
   return null;
@@ -180,11 +208,8 @@ export async function getFileRetry(
 export async function deleteFile(id: string) {
   const desktop = getDesktopApi();
   if (desktop) {
-    try {
-      await desktop.deleteStoredFile({ id });
-    } catch {
-      // continue to IndexedDB cleanup
-    }
+    const res = await desktop.deleteStoredFile({ id });
+    if (!res.ok) throw new Error(res.message || "Failed to delete stored file.");
   }
   try {
     await deleteIdb(id);

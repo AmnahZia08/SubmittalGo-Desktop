@@ -1,3 +1,4 @@
+import { writeState } from "./durableState";
 import { putFile } from "./fileStore";
 import { asPdfFile, getPdfPageCount } from "./pdf/pdfFiles";
 
@@ -33,5 +34,5 @@ export async function persistCustomSubmittalFromFile(file: File): Promise<void> 
       sourceName,
     })),
   };
-  localStorage.setItem(CUSTOM_STORAGE_KEY, JSON.stringify(payload));
+  await writeState(CUSTOM_STORAGE_KEY, JSON.stringify(payload));
 }

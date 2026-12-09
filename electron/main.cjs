@@ -13,6 +13,7 @@ const {
   shell,
   nativeImage,
   utilityProcess,
+  session,
 } = require("electron");
 const path = require("path");
 const fs = require("fs/promises");
@@ -20,6 +21,7 @@ const fsSync = require("fs");
 const http = require("http");
 const net = require("net");
 const { pathToFileURL } = require("url");
+const { createStorage } = require("./storage.cjs");
 
 const isDev = !app.isPackaged && process.env.SUBMITTAL_DESKTOP_PROD !== "1";
 const DEV_URL = process.env.SUBMITTAL_DESKTOP_URL || "http://localhost:3010";
@@ -30,6 +32,16 @@ let mainWindow = null;
 let nextServerProcess = null;
 /** @type {string | null} */
 let productionUrl = null;
+/** @type {ReturnType<typeof createStorage> | null} */
+let storage = null;
+
+function getStorage() {
+  if (!storage) {
+    storage = createStorage(app.getPath("userData"));
+    storage.loadStateSync();
+  }
+  return storage;
+}
 
 const ICON_PNG = path.join(__dirname, "assets", "icon.png");
 const ICON_ICNS = path.join(__dirname, "assets", "icon.icns");
@@ -196,8 +208,24 @@ function createWindow(loadUrl) {
 // Show as "Submittal Go" in the menu bar while unpackaged.
 app.setName("Submittal Go");
 
+// One instance only: a second copy would start its own server on another port and
+// write the same userData files concurrently. Focus the existing window instead.
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  });
+}
+
 app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) return;
   applyDockIcon();
+  // Load durable state before any renderer asks for it.
+  getStorage();
 
   let loadUrl = DEV_URL;
   if (!isDev) {
@@ -224,8 +252,34 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on("before-quit", () => {
-  stopProductionServer();
+/** Set once pending disk writes have been flushed and quitting may proceed. */
+let storageFlushedForQuit = false;
+
+app.on("before-quit", (event) => {
+  if (storageFlushedForQuit || !storage) {
+    stopProductionServer();
+    return;
+  }
+  // Hold the quit until every queued write (PDFs, stamps, state) is on disk.
+  event.preventDefault();
+  void (async () => {
+    try {
+      await session.defaultSession.flushStorageData();
+    } catch {
+      // ignore
+    }
+    try {
+      await Promise.race([
+        storage.drain(),
+        new Promise((resolve) => setTimeout(resolve, 15000)),
+      ]);
+    } catch (err) {
+      console.error("[storage] drain before quit failed", err);
+    }
+    storageFlushedForQuit = true;
+    stopProductionServer();
+    app.quit();
+  })();
 });
 
 app.on("window-all-closed", () => {
@@ -235,27 +289,9 @@ app.on("window-all-closed", () => {
 /** User data folder for local PDF scratch. */
 ipcMain.handle("desktop:getUserDataPath", () => app.getPath("userData"));
 
-/** Persistent PDF/blob store under userData — avoids flaky Chromium IndexedDB on Windows. */
-function storedFilesDir() {
-  return path.join(app.getPath("userData"), "stored-files");
-}
-
-function safeStoredFileId(id) {
-  const safe = String(id || "")
-    .replace(/[^a-zA-Z0-9._-]+/g, "_")
-    .slice(0, 180);
-  if (!safe) throw new Error("Invalid file id.");
-  return safe;
-}
-
-function storedFilePaths(id) {
-  const safe = safeStoredFileId(id);
-  const dir = storedFilesDir();
-  return {
-    dir,
-    bin: path.join(dir, `${safe}.bin`),
-    meta: path.join(dir, `${safe}.json`),
-  };
+/** Persistent PDF/blob store under userData (see electron/storage.cjs). */
+function errorMessage(err, fallback) {
+  return err instanceof Error && err.message ? err.message : fallback;
 }
 
 ipcMain.handle("desktop:writeStoredFile", async (_event, payload) => {
@@ -267,32 +303,17 @@ ipcMain.handle("desktop:writeStoredFile", async (_event, payload) => {
     return { ok: false, message: "Missing file data." };
   }
   try {
-    const { dir, bin, meta } = storedFilePaths(id);
-    await fs.mkdir(dir, { recursive: true });
-    const tmp = `${bin}.tmp`;
-    const buf = Buffer.from(dataBase64, "base64");
-    await fs.writeFile(tmp, buf);
-    /** @type {Record<string, unknown>} */
-    const metaBody = {
-      name: typeof name === "string" && name ? name : `${safeStoredFileId(id)}.pdf`,
-      type: typeof type === "string" && type ? type : "application/pdf",
-    };
-    if (record && typeof record === "object" && !Array.isArray(record)) {
-      metaBody.record = record;
-    }
-    await fs.writeFile(meta, JSON.stringify(metaBody));
-    try {
-      await fs.unlink(bin);
-    } catch {
-      // first write
-    }
-    await fs.rename(tmp, bin);
+    await getStorage().writeStoredFile({
+      id,
+      data: Buffer.from(dataBase64, "base64"),
+      name,
+      type,
+      record,
+    });
     return { ok: true };
   } catch (err) {
-    return {
-      ok: false,
-      message: err instanceof Error ? err.message : "Failed to write stored file.",
-    };
+    console.error("[storage] write failed", id, err);
+    return { ok: false, message: errorMessage(err, "Failed to write stored file.") };
   }
 });
 
@@ -302,32 +323,21 @@ ipcMain.handle("desktop:readStoredFile", async (_event, payload) => {
     return { ok: false, message: "Missing file id." };
   }
   try {
-    const { bin, meta } = storedFilePaths(id);
-    const buf = await fs.readFile(bin);
-    let name = `${safeStoredFileId(id)}.pdf`;
-    let type = "application/pdf";
-    /** @type {Record<string, unknown> | undefined} */
-    let record;
-    try {
-      const raw = await fs.readFile(meta, "utf8");
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.name === "string" && parsed.name) name = parsed.name;
-      if (parsed && typeof parsed.type === "string" && parsed.type) type = parsed.type;
-      if (parsed && parsed.record && typeof parsed.record === "object" && !Array.isArray(parsed.record)) {
-        record = parsed.record;
-      }
-    } catch {
-      // meta optional
-    }
-    return { ok: true, dataBase64: buf.toString("base64"), name, type, record };
-  } catch (err) {
-    if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
-      return { ok: false, missing: true };
+    const result = await getStorage().readStoredFile(id);
+    if (!result.ok) {
+      if (!result.missing) console.error("[storage] read failed", id, result.message);
+      return result;
     }
     return {
-      ok: false,
-      message: err instanceof Error ? err.message : "Failed to read stored file.",
+      ok: true,
+      dataBase64: result.data.toString("base64"),
+      name: result.name,
+      type: result.type,
+      record: result.record,
     };
+  } catch (err) {
+    console.error("[storage] read failed", id, err);
+    return { ok: false, message: errorMessage(err, "Failed to read stored file.") };
   }
 });
 
@@ -337,39 +347,58 @@ ipcMain.handle("desktop:deleteStoredFile", async (_event, payload) => {
     return { ok: false, message: "Missing file id." };
   }
   try {
-    const { bin, meta } = storedFilePaths(id);
-    await Promise.allSettled([fs.unlink(bin), fs.unlink(meta)]);
+    await getStorage().deleteStoredFile(id);
     return { ok: true };
   } catch (err) {
-    return {
-      ok: false,
-      message: err instanceof Error ? err.message : "Failed to delete stored file.",
-    };
+    console.error("[storage] delete failed", id, err);
+    return { ok: false, message: errorMessage(err, "Failed to delete stored file.") };
   }
 });
 
 ipcMain.handle("desktop:listStoredFileIds", async () => {
   try {
-    const dir = storedFilesDir();
-    let entries = [];
-    try {
-      entries = await fs.readdir(dir);
-    } catch (err) {
-      if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
-        return { ok: true, ids: [] };
-      }
-      throw err;
-    }
-    const ids = entries
-      .filter((name) => name.endsWith(".bin"))
-      .map((name) => name.slice(0, -4));
-    return { ok: true, ids };
+    return { ok: true, ids: await getStorage().listStoredFileIds() };
   } catch (err) {
     return {
       ok: false,
       ids: [],
-      message: err instanceof Error ? err.message : "Failed to list stored files.",
+      message: errorMessage(err, "Failed to list stored files."),
     };
+  }
+});
+
+/**
+ * Small JSON app state (form, attachments list, overlay layer, …). The preload
+ * loads a snapshot synchronously so pages can read state during first render,
+ * independent of the page origin (localStorage is tied to the server port).
+ */
+ipcMain.on("desktop:stateSnapshotSync", (event) => {
+  try {
+    event.returnValue = { ok: true, state: getStorage().getStateSnapshot() };
+  } catch (err) {
+    event.returnValue = { ok: false, state: {}, message: errorMessage(err, "State unavailable.") };
+  }
+});
+
+ipcMain.handle("desktop:stateSet", async (_event, payload) => {
+  const { key, value } = payload ?? {};
+  try {
+    await getStorage().setState(key, value);
+    return { ok: true };
+  } catch (err) {
+    console.error("[storage] state write failed", key, err);
+    return { ok: false, message: errorMessage(err, "Failed to save state.") };
+  }
+});
+
+ipcMain.handle("desktop:stateRemove", async (_event, payload) => {
+  const { key } = payload ?? {};
+  try {
+    await getStorage().removeState(key);
+    return { ok: true };
+  } catch (err) {
+    console.error("[storage] state remove failed", key, err);
+    return { ok: false, message: errorMessage(err, "Failed to remove state.") };
   }
 });
 

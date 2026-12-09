@@ -1,103 +1,88 @@
-import { describe, expect, it } from "vitest";
-import {
-  CUSTOM_INDEX_FILE_ID,
-  PREVIEW_EDIT_FILE_ID,
-  clearStagedPreviewEdit,
-  hasStagedPreviewEditFlag,
-  markStagedPreviewEdit,
-} from "@/app/lib/pdf/pdfEditNav";
-import { deleteFile, getFile, getFileRetry, putFile } from "@/app/lib/fileStore";
-import { asPdfFile, getPdfPageCount } from "@/app/lib/pdf/pdfFiles";
+import { beforeEach, describe, expect, it } from "vitest";
+import { generateSubmittalPdfWithTargets } from "@/app/lib/pdf/generateSubmittalPdf";
+import type { AttachmentRow } from "@/app/lib/pdf/generateSubmittalPdf";
+import { CUSTOM_INDEX_FILE_ID } from "@/app/lib/pdf/pdfEditNav";
+import { getFile, putFile } from "@/app/lib/fileStore";
+import { getPdfPageCount } from "@/app/lib/pdf/pdfFiles";
+import { mockAssetFetch } from "../helpers/assetFetch";
 import { makePdfFile, pdfPageCount } from "../helpers/pdfFixtures";
 
 /**
- * Mirrors buildCurrentSubmittalFile staged-edit preference from submittal-go:
- * when the live preview has staged edits (or the desktop session flag is set),
- * Generate must download PREVIEW_EDIT_FILE_ID instead of regenerating.
+ * Generate and the live preview share one page map produced by the generator.
+ * Overlay roles must line up with real pages even when pages overflow.
  */
-async function buildCurrentSubmittalFile(opts: {
-  hasStagedEdits: boolean;
-  getCurrentFile: () => File | null;
-  regenerate: () => Promise<File>;
-}): Promise<File> {
-  if (opts.hasStagedEdits || hasStagedPreviewEditFlag()) {
-    const staged =
-      (await getFileRetry(PREVIEW_EDIT_FILE_ID)) ?? opts.getCurrentFile();
-    if (staged) return asPdfFile(staged);
+describe("generator page map (overlay roles)", () => {
+  beforeEach(() => {
+    mockAssetFetch();
+  });
+
+  async function pdfFromBytes(bytes: Uint8Array) {
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    return new File([buf], "out.pdf", { type: "application/pdf" });
   }
-  return opts.regenerate();
-}
 
-describe("staged edit Generate preference", () => {
-  it("prefers PREVIEW_EDIT_FILE_ID over regenerating when staged edits exist", async () => {
-    const staged = await makePdfFile(4, "edited-preview.pdf");
-    const regenerated = await makePdfFile(2, "fresh.pdf");
-    await putFile(PREVIEW_EDIT_FILE_ID, staged);
-
-    const result = await buildCurrentSubmittalFile({
-      hasStagedEdits: true,
-      getCurrentFile: () => null,
-      regenerate: async () => regenerated,
+  it("returns one unique role per output page", async () => {
+    await putFile("a2", await makePdfFile(2, "two.pdf"));
+    const attachments: AttachmentRow[] = [
+      { id: "a1", name: "N/A item", status: "na" },
+      { id: "a2", name: "Two pages", status: "attached" },
+      { id: "a3", name: "No heading", status: "na", hideHeading: true },
+    ];
+    const { bytes, targets } = await generateSubmittalPdfWithTargets({
+      projectDetails: [{ label: "Project", value: "X" }],
+      attachments,
     });
-
-    expect(await pdfPageCount(result)).toBe(4);
-    expect(result.size).toBe(staged.size);
+    expect(await pdfPageCount(await pdfFromBytes(bytes))).toBe(targets.length);
+    expect(targets.map((t) => t.role)).toEqual([
+      "cover",
+      "auto-index",
+      "heading:a1",
+      "na:a1",
+      "heading:a2",
+      "att:a2:p1",
+      "att:a2:p2",
+      "na:a3",
+    ]);
   });
 
-  it("uses the durable staged flag after remount (hasStagedEdits false)", async () => {
-    const staged = await makePdfFile(5, "remount-staged.pdf");
-    const regenerated = await makePdfFile(1, "fresh.pdf");
-    await putFile(PREVIEW_EDIT_FILE_ID, staged);
-    await markStagedPreviewEdit();
-
-    const result = await buildCurrentSubmittalFile({
-      hasStagedEdits: false,
-      getCurrentFile: () => null,
-      regenerate: async () => regenerated,
+  it("keeps headings aligned when the generated index overflows onto a second page", async () => {
+    const attachments: AttachmentRow[] = Array.from({ length: 60 }, (_, i) => ({
+      id: `a${i}`,
+      name: `Attachment number ${i} with a reasonably long description`,
+      status: "na" as const,
+      hideHeading: true,
+    }));
+    const { bytes, targets } = await generateSubmittalPdfWithTargets({
+      projectDetails: [{ label: "Project", value: "Big" }],
+      attachments,
     });
-
-    expect(hasStagedPreviewEditFlag()).toBe(true);
-    expect(await pdfPageCount(result)).toBe(5);
-    await clearStagedPreviewEdit();
+    const roles = targets.map((t) => t.role);
+    expect(await pdfPageCount(await pdfFromBytes(bytes))).toBe(targets.length);
+    expect(roles).toContain("auto-index:2");
+    expect(new Set(roles).size).toBe(roles.length);
+    // The first N/A page comes right after the last index page.
+    const lastIndex = roles.map((r) => r?.startsWith("auto-index")).lastIndexOf(true);
+    expect(roles[lastIndex + 1]).toBe("na:a0");
+    expect(roles[roles.length - 1]).toBe("na:a59");
   });
 
-  it("falls back to the in-memory current file when IndexedDB staged id is missing", async () => {
-    await deleteFile(PREVIEW_EDIT_FILE_ID);
-    await clearStagedPreviewEdit();
-    const current = await makePdfFile(3, "memory.pdf");
-    const regenerated = await makePdfFile(1, "fresh.pdf");
-
-    const result = await buildCurrentSubmittalFile({
-      hasStagedEdits: true,
-      getCurrentFile: () => current,
-      regenerate: async () => regenerated,
-    });
-
-    expect(await getPdfPageCount(result)).toBe(3);
-  });
-
-  it("regenerates when there are no staged edits and no session flag", async () => {
-    await clearStagedPreviewEdit();
-    const staged = await makePdfFile(9, "stale.pdf");
-    await putFile(PREVIEW_EDIT_FILE_ID, staged);
-    const regenerated = await makePdfFile(2, "fresh.pdf");
-
-    const result = await buildCurrentSubmittalFile({
-      hasStagedEdits: false,
-      getCurrentFile: () => staged,
-      regenerate: async () => regenerated,
-    });
-
-    expect(await pdfPageCount(result)).toBe(2);
-  });
-
-  it("stores and reloads a custom index under CUSTOM_INDEX_FILE_ID", async () => {
+  it("maps custom index pages to the stored index file", async () => {
     const index = await makePdfFile(2, "index.pdf");
-    await putFile(CUSTOM_INDEX_FILE_ID, asPdfFile(index));
-    const loaded = await getFile(CUSTOM_INDEX_FILE_ID);
-    expect(loaded).not.toBeNull();
-    expect(await pdfPageCount(loaded!)).toBe(2);
-    await deleteFile(CUSTOM_INDEX_FILE_ID);
-    expect(await getFile(CUSTOM_INDEX_FILE_ID)).toBeNull();
+    await putFile(CUSTOM_INDEX_FILE_ID, index);
+    const stored = await getFile(CUSTOM_INDEX_FILE_ID);
+    expect(stored).not.toBeNull();
+    expect(await getPdfPageCount(stored!)).toBe(2);
+
+    const { targets } = await generateSubmittalPdfWithTargets({
+      projectDetails: [],
+      attachments: [],
+      customIndexFile: stored,
+    });
+    expect(targets.map((t) => t.role)).toEqual([
+      "cover",
+      `att:${CUSTOM_INDEX_FILE_ID}:p1`,
+      `att:${CUSTOM_INDEX_FILE_ID}:p2`,
+    ]);
+    expect(targets[1]?.attachment?.fileId).toBe(CUSTOM_INDEX_FILE_ID);
   });
 });

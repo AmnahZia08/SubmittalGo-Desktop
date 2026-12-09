@@ -2,12 +2,10 @@
 
 import { Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { deleteFile, getFile, getFileRetry, putFile } from "../lib/fileStore";
-import {
-  generateSubmittalPdf,
-  type AttachmentRow,
-  type ProjectDetailRow,
-} from "../lib/pdf/generateSubmittalPdf";
+import { deleteFile, getFile, putFile } from "../lib/fileStore";
+import type { AttachmentRow, ProjectDetailRow } from "../lib/pdf/generateSubmittalPdf";
+import { buildSubmittalWithEdits } from "../lib/pdf/submittalWithEdits";
+import { readState, removeState, writeStateSoon } from "../lib/durableState";
 import { compressPdfUnderMaxBytes } from "../lib/pdf/compressPdf";
 import { persistCustomSubmittalFromFile } from "../lib/customSubmittalStore";
 import { asPdfFile, mergeSelectedFiles, removePdfPages } from "../lib/pdf/pdfFiles";
@@ -15,9 +13,12 @@ import {
   openPdfEditTab,
   CUSTOM_INDEX_FILE_ID,
   PREVIEW_EDIT_FILE_ID,
-  hasStagedPreviewEditFlag,
   subscribePdfEditSaved,
 } from "../lib/pdf/pdfEditNav";
+import {
+  remapPreviewOverlaysAfterPageRemoval,
+  removePreviewOverlaysForSection,
+} from "../lib/pdf/previewOverlayLayer";
 import { AppHeader } from "../components/AppHeader";
 import { AttachmentList } from "../components/AttachmentList";
 import { PdfThumb } from "../components/PdfThumb";
@@ -57,7 +58,7 @@ function SubmittalMakerInner() {
   const [thumbRevisions, setThumbRevisions] = useState<Record<string, number>>({});
   const [hydrated, setHydrated] = useState(false);
 
-  // Defaults only — localStorage is loaded after mount to avoid SSR hydration mismatches.
+  // Defaults only — durable state is loaded after mount to avoid SSR hydration mismatches.
   const [attachments, setAttachments] = useState<AttachmentRow[]>([]);
   const [isAddingAttachment, setIsAddingAttachment] = useState(false);
   const [addingAfterId, setAddingAfterId] = useState<string | null>(null);
@@ -77,32 +78,34 @@ function SubmittalMakerInner() {
   ]);
 
   useEffect(() => {
-    setAttachments(parseAttachments(localStorage.getItem(ATTACHMENTS_STORAGE_KEY)));
-    setProjectDetails(parseProjectDetails(localStorage.getItem(PROJECT_DETAILS_STORAGE_KEY)));
-    setCustomIndexMeta(parseCustomIndexMeta(localStorage.getItem(CUSTOM_INDEX_STORAGE_KEY)));
+    setAttachments(parseAttachments(readState(ATTACHMENTS_STORAGE_KEY)));
+    setProjectDetails(parseProjectDetails(readState(PROJECT_DETAILS_STORAGE_KEY)));
+    setCustomIndexMeta(parseCustomIndexMeta(readState(CUSTOM_INDEX_STORAGE_KEY)));
     setHydrated(true);
   }, []);
 
   useEffect(() => {
     if (!hydrated) return;
-    localStorage.setItem(ATTACHMENTS_STORAGE_KEY, JSON.stringify(attachments));
+    writeStateSoon(ATTACHMENTS_STORAGE_KEY, JSON.stringify(attachments));
   }, [hydrated, attachments]);
 
   useEffect(() => {
     if (!hydrated) return;
-    localStorage.setItem(PROJECT_DETAILS_STORAGE_KEY, JSON.stringify(projectDetails));
+    writeStateSoon(PROJECT_DETAILS_STORAGE_KEY, JSON.stringify(projectDetails));
   }, [hydrated, projectDetails]);
 
   useEffect(() => {
     if (!hydrated) return;
     if (customIndexMeta) {
-      localStorage.setItem(CUSTOM_INDEX_STORAGE_KEY, JSON.stringify(customIndexMeta));
+      writeStateSoon(CUSTOM_INDEX_STORAGE_KEY, JSON.stringify(customIndexMeta));
     } else {
-      localStorage.removeItem(CUSTOM_INDEX_STORAGE_KEY);
+      removeState(CUSTOM_INDEX_STORAGE_KEY).catch((err) =>
+        console.error("[submittal] failed to clear custom index state", err),
+      );
     }
   }, [hydrated, customIndexMeta]);
 
-  // Restore custom index PDF from IndexedDB when metadata says one was attached,
+  // Restore custom index PDF from disk when metadata says one was attached,
   // and refresh after PDF edits (thumb revision bumps).
   useEffect(() => {
     let cancelled = false;
@@ -111,7 +114,14 @@ function SubmittalMakerInner() {
         setCustomIndexFile(null);
         return;
       }
-      const stored = await getFile(CUSTOM_INDEX_FILE_ID);
+      let stored: File | null;
+      try {
+        stored = await getFile(CUSTOM_INDEX_FILE_ID);
+      } catch (err) {
+        // Unreadable right now (file lock) — keep the metadata; never forget the index.
+        console.error("[submittal] custom index read failed", err);
+        return;
+      }
       if (cancelled) return;
       if (!stored || !isPdfFile(stored)) {
         setCustomIndexMeta(null);
@@ -132,8 +142,7 @@ function SubmittalMakerInner() {
   ]);
 
   function bumpThumbRevision(fileId: string) {
-    // Preview-page edits are stored as the staged full PDF; regenerating would wipe them.
-    // SubmittalLivePreview loads that file via subscribePdfEditSaved / previewEditTick.
+    // Preview-page edits live in the overlay layer; previewEditTick rebuilds the preview.
     if (fileId === PREVIEW_EDIT_FILE_ID) return;
     setThumbRevisions((prev) => ({
       ...prev,
@@ -273,7 +282,16 @@ function SubmittalMakerInner() {
   async function removeAttachment(id: string) {
     setAttachments((prev) => prev.filter((a) => a.id !== id));
     if (addingAfterId === id) resetAddAttachmentForm();
-    await deleteFile(id);
+    try {
+      await removePreviewOverlaysForSection(id);
+    } catch (err) {
+      console.error("[submittal] failed to drop overlays for removed attachment", err);
+    }
+    try {
+      await deleteFile(id);
+    } catch (err) {
+      console.error("[submittal] failed to delete attachment file", err);
+    }
   }
 
   async function removeStoredPdfPage(fileId: string, page: number, sectionId?: string) {
@@ -289,6 +307,8 @@ function SubmittalMakerInner() {
       return;
     }
     await putFile(fileId, next);
+    // Overlays placed on later pages of this file move up one page with them.
+    await remapPreviewOverlaysAfterPageRemoval(fileId, page);
     if (fileId === CUSTOM_INDEX_FILE_ID) {
       setCustomIndexFile(next);
       setCustomIndexMeta({
@@ -334,43 +354,16 @@ function SubmittalMakerInner() {
     }));
     const downloadName = submittalDownloadName(pdfRows);
 
-    // Cover/index/heading edits live in the staged full preview PDF. Regenerating
-    // would drop them — download what the live preview is showing instead.
-    // Desktop same-window edit remounts this page, so also honor the sessionStorage
-    // flag when the in-memory stagedEditsRef was lost.
-    if (
-      previewRef.current?.hasStagedEdits() ||
-      hasStagedPreviewEditFlag()
-    ) {
-      const staged =
-        (await getFileRetry(PREVIEW_EDIT_FILE_ID)) ??
-        previewRef.current?.getCurrentFile() ??
-        null;
-      if (staged) {
-        const normalized = asPdfFile(staged);
-        return new File([normalized], downloadName, {
-          type: "application/pdf",
-          lastModified: normalized.lastModified || Date.now(),
-        });
-      }
-    }
-
-    let indexForPdf = customIndexFile;
-    if (customIndexMeta && !indexForPdf) {
-      indexForPdf = await getFile(CUSTOM_INDEX_FILE_ID);
-    }
-    const bytes = await generateSubmittalPdf({
+    // Same pipeline as the live preview: generate from form data, then apply the
+    // saved page edits. Generate compresses the final file afterwards.
+    const built = await buildSubmittalWithEdits({
       projectDetails: pdfRows,
       attachments,
-      customIndexFile: indexForPdf,
+      useCustomIndex: Boolean(customIndexMeta),
+      compress: false,
+      fileName: downloadName,
     });
-    const buf = (bytes.buffer as ArrayBuffer).slice(
-      bytes.byteOffset,
-      bytes.byteOffset + bytes.byteLength,
-    );
-    return new File([buf], downloadName, {
-      type: "application/pdf",
-    });
+    return new File([built.file], downloadName, { type: "application/pdf" });
   }
 
   async function openInCustom() {
@@ -624,6 +617,13 @@ function SubmittalMakerInner() {
                 a.click();
                 a.remove();
                 window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+              } catch (err) {
+                console.error("[submittal] generate failed", err);
+                window.alert(
+                  err instanceof Error && err.message
+                    ? `Could not generate the submittal: ${err.message}`
+                    : "Could not generate the submittal. Please try again.",
+                );
               } finally {
                 setIsGenerating(false);
               }
@@ -641,6 +641,7 @@ function SubmittalMakerInner() {
             attachments={attachments}
             revisionKey={previewRevisionKey}
             previewEditTick={previewEditTick}
+            formReady={hydrated}
             useCustomIndex={Boolean(customIndexFile)}
             lockPageWidth={isAddingAttachment}
             onRemovePage={(info) => {

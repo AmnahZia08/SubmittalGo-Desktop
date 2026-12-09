@@ -61,6 +61,7 @@ describe("overlay pure helpers", () => {
   it("detects image overlays and burnable content", () => {
     expect(isImageOverlay({ kind: "signature", imageBase64: "abc" })).toBe(true);
     expect(isImageOverlay({ kind: "stamp", imageBase64: "abc" })).toBe(true);
+    expect(isImageOverlay({ kind: "stamp", assetId: "ia-1" })).toBe(true);
     expect(isImageOverlay({ kind: "signature" })).toBe(false);
     expect(isImageOverlay({ kind: "text", imageBase64: "abc" })).toBe(false);
 
@@ -69,6 +70,11 @@ describe("overlay pure helpers", () => {
     expect(
       overlayHasBurnableContent(
         textOverlay({ kind: "signature", imageBase64: TINY_PNG_BASE64, text: "" }),
+      ),
+    ).toBe(true);
+    expect(
+      overlayHasBurnableContent(
+        textOverlay({ kind: "stamp", assetId: "ia-1", text: "" }),
       ),
     ).toBe(true);
   });

@@ -1,99 +1,14 @@
-import {
-  deleteJsonDiskRecord,
-  isDiskStoreAvailable,
-  readJsonDiskRecord,
-  writeJsonDiskRecord,
-} from "../desktop/diskRecordStore";
-
 export const PDF_EDIT_CHANNEL = "sg-pdf-edit";
 
-/** Disk / IndexedDB id for the staged full-submittal preview when editing generated pages. */
+/**
+ * Stored-file id of the clean (overlay-free) preview PDF handed to the editor
+ * when editing pages of the live preview. Edits made there are saved to the
+ * preview overlay layer (previewOverlayLayer.ts), not burned into this file.
+ */
 export const PREVIEW_EDIT_FILE_ID = "sm-live-preview-edit";
 
 /** Disk / IndexedDB id for an optional user-uploaded document index PDF. */
 export const CUSTOM_INDEX_FILE_ID = "sm-custom-index";
-
-/**
- * Durable flag: full-preview edits were saved to PREVIEW_EDIT_FILE_ID.
- * Browser: localStorage. Desktop: disk is required; localStorage is a sync cache.
- */
-export const STAGED_PREVIEW_FLAG_KEY = "sm_staged_preview_v1";
-const STAGED_FLAG_DISK_ID = "staged-flag";
-
-function readStagedFlag(): string | null {
-  try {
-    const local = localStorage.getItem(STAGED_PREVIEW_FLAG_KEY);
-    if (local != null) return local;
-    const session = sessionStorage.getItem(STAGED_PREVIEW_FLAG_KEY);
-    if (session != null) {
-      localStorage.setItem(STAGED_PREVIEW_FLAG_KEY, session);
-      sessionStorage.removeItem(STAGED_PREVIEW_FLAG_KEY);
-      return session;
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
-function writeStagedFlagLocal(value: "1") {
-  try {
-    localStorage.setItem(STAGED_PREVIEW_FLAG_KEY, value);
-  } catch {
-    // ignore
-  }
-  try {
-    sessionStorage.removeItem(STAGED_PREVIEW_FLAG_KEY);
-  } catch {
-    // ignore
-  }
-}
-
-function clearStagedFlagLocal() {
-  try {
-    localStorage.removeItem(STAGED_PREVIEW_FLAG_KEY);
-  } catch {
-    // ignore
-  }
-  try {
-    sessionStorage.removeItem(STAGED_PREVIEW_FLAG_KEY);
-  } catch {
-    // ignore
-  }
-}
-
-/** Refresh localStorage staged flag from disk (or migrate local → disk). */
-export async function hydrateStagedPreviewFlagFromDisk() {
-  if (!isDiskStoreAvailable()) return;
-  const fromDisk = await readJsonDiskRecord(STAGED_FLAG_DISK_ID);
-  if (fromDisk != null) {
-    if (fromDisk === "1") writeStagedFlagLocal("1");
-    else clearStagedFlagLocal();
-    return;
-  }
-  const local = readStagedFlag();
-  if (local === "1") {
-    await writeJsonDiskRecord(STAGED_FLAG_DISK_ID, "1");
-  }
-}
-
-export async function markStagedPreviewEdit() {
-  writeStagedFlagLocal("1");
-  if (isDiskStoreAvailable()) {
-    await writeJsonDiskRecord(STAGED_FLAG_DISK_ID, "1");
-  }
-}
-
-export async function clearStagedPreviewEdit() {
-  clearStagedFlagLocal();
-  if (isDiskStoreAvailable()) {
-    await deleteJsonDiskRecord(STAGED_FLAG_DISK_ID);
-  }
-}
-
-export function hasStagedPreviewEditFlag(): boolean {
-  return readStagedFlag() === "1";
-}
 
 export type PdfEditSavedMessage = {
   type: "saved";
@@ -115,7 +30,6 @@ export function openPdfEditTab(opts: {
   if (opts.nodeId) params.set("nodeId", opts.nodeId);
   if (opts.page != null && opts.page > 0) params.set("page", String(opts.page));
   // Same window — desktop should not spawn a second Electron/browser window.
-  // Staged edits survive via IndexedDB + durable STAGED_PREVIEW_FLAG_KEY + ?edited=.
   window.location.assign(`/pdf-edit?${params.toString()}`);
 }
 

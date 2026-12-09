@@ -254,6 +254,15 @@ async function migrateCompanyDocsIdbToDiskIfNeeded(): Promise<CompanyDocument[]>
     };
     await persistCompanyRecordToDisk(record);
   }
+  // Disk is the only store on desktop now; drop legacy copies so documents the
+  // user deletes later can never be resurrected from IndexedDB.
+  for (const row of legacy) {
+    try {
+      await runStore("readwrite", (store) => store.delete(row.id));
+    } catch {
+      // ignore
+    }
+  }
   disk = await listCompanyMetaFromDisk();
   return disk;
 }
@@ -346,11 +355,6 @@ export async function addCompanyDocuments(files: File[]): Promise<{
         }),
       };
       await persistCompanyRecordToDisk(record);
-      try {
-        await runStore("readwrite", (store) => store.put(record));
-      } catch {
-        // Disk is source of truth on desktop.
-      }
       byName.set(fileName.toLowerCase(), toMeta(record));
       added.push(toMeta(record));
     }

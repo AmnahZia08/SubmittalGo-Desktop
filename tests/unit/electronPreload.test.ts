@@ -11,6 +11,9 @@ describe("electron preload bridge contract", () => {
     for (const method of [
       "isDesktop",
       "getUserDataPath",
+      "getState",
+      "setState",
+      "removeState",
       "writeStoredFile",
       "readStoredFile",
       "deleteStoredFile",

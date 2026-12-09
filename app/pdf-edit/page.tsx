@@ -34,14 +34,19 @@ import {
   type PdfTextHit,
 } from "../lib/pdf/pdfTextHits";
 import {
-  markStagedPreviewEdit,
   notifyPdfEditSaved,
   PREVIEW_EDIT_FILE_ID,
 } from "../lib/pdf/pdfEditNav";
 import {
-  mergePreviewOverlayLayer,
+  ensureLegacyPreviewStateMigrated,
+  loadPreviewOverlayLayer,
   overlaysToRoleItems,
   readStashedPreviewPageTargets,
+  remapRoleOverlaysToPages,
+  replacePreviewOverlayItemsForRoles,
+  resolveOverlayImages,
+  rolesForTargets,
+  type PreviewPageTargetSnapshot,
 } from "../lib/pdf/previewOverlayLayer";
 
 const PREVIEW_WIDTH = 520;
@@ -139,6 +144,7 @@ function overlayContentEqual(a: TextOverlay, b: TextOverlay): boolean {
     a.text === b.text &&
     a.dateText === b.dateText &&
     a.imageBase64 === b.imageBase64 &&
+    a.assetId === b.assetId &&
     a.fontSize === b.fontSize &&
     resolveOverlayFontId(a) === resolveOverlayFontId(b) &&
     a.color === b.color &&
@@ -238,6 +244,7 @@ async function newImageOverlay(
     borderWidth: 0,
     borderColor: "#102033",
     kind,
+    assetId: asset.id,
     imageBase64: asset.dataBase64,
     imageMime: "image/png",
     dateText: kind === "signature" ? dateText : undefined,
@@ -284,6 +291,14 @@ function PdfEditInner() {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const overlaysRef = useRef(overlays);
   overlaysRef.current = overlays;
+  /**
+   * Preview mode (editing the live submittal preview): overlays are data in the
+   * preview overlay layer, loaded here as editable items and saved back by page
+   * role — never burned into a PDF, so they can be moved/deleted later and they
+   * survive regenerate, restart and Generate.
+   */
+  const isPreviewMode = fileId === PREVIEW_EDIT_FILE_ID;
+  const previewTargetsRef = useRef<PreviewPageTargetSnapshot[]>([]);
 
   useEffect(() => {
     void ensurePdfWorker();
@@ -303,10 +318,31 @@ function PdfEditInner() {
           setLoadError("Document not found. Go back and try Edit again.");
           return;
         }
+        if (fileId === PREVIEW_EDIT_FILE_ID) {
+          await ensureLegacyPreviewStateMigrated();
+          const targets = readStashedPreviewPageTargets();
+          if (targets.length === 0) {
+            setLoadError("This preview is out of date. Go back and click Edit again.");
+            return;
+          }
+          const existing = await resolveOverlayImages(
+            remapRoleOverlaysToPages(loadPreviewOverlayLayer().items, targets),
+          );
+          if (cancelled) return;
+          previewTargetsRef.current = targets;
+          setOverlays(existing);
+          setHistory([]);
+        }
         setFile(stored);
         setLoadError(null);
-      } catch {
-        if (!cancelled) setLoadError("Failed to load document.");
+      } catch (err) {
+        if (!cancelled) {
+          setLoadError(
+            err instanceof Error && err.message
+              ? `Failed to load document: ${err.message}`
+              : "Failed to load document.",
+          );
+        }
       }
     })();
     return () => {
@@ -736,26 +772,29 @@ function PdfEditInner() {
     toSave = toSave.filter(overlayHasBurnableContent);
     setSaving(true);
     try {
-      const { file: edited, stillOverLimit } = await applyTextOverlaysToPdf(
-        file,
-        toSave,
-      );
-      await putFile(fileId, edited);
-      // Desktop remounts the parent via same-window navigation — persist a flag so
-      // Generate/Custom still prefer this staged PDF after BroadcastChannel is gone.
-      if (fileId === PREVIEW_EDIT_FILE_ID) {
-        await markStagedPreviewEdit();
-        // Persist overlays by page role so form/attachment changes can re-apply them
-        // after the live preview regenerates (disk-backed on desktop).
-        const stashed = readStashedPreviewPageTargets();
-        const maxPage = Math.max(0, ...toSave.map((o) => o.page));
-        const targets = Array.from({ length: maxPage }, (_, i) => stashed[i] ?? {});
-        await mergePreviewOverlayLayer(overlaysToRoleItems(toSave, targets));
+      let stillOverLimit = false;
+      let editedSize = 0;
+      if (isPreviewMode) {
+        // Save the full set of this preview's overlays back to the layer.
+        const targets = previewTargetsRef.current;
+        if (targets.length === 0) {
+          throw new Error("This preview is out of date. Go back and click Edit again.");
+        }
+        await replacePreviewOverlayItemsForRoles(
+          rolesForTargets(targets),
+          overlaysToRoleItems(toSave, targets),
+        );
+      } else {
+        const burnable = await resolveOverlayImages(toSave);
+        const applied = await applyTextOverlaysToPdf(file, burnable);
+        await putFile(fileId, applied.file);
+        stillOverLimit = applied.stillOverLimit;
+        editedSize = applied.file.size;
       }
       notifyPdfEditSaved(fileId, nodeId || undefined);
 
       if (stillOverLimit) {
-        const mb = (edited.size / (1024 * 1024)).toFixed(1);
+        const mb = (editedSize / (1024 * 1024)).toFixed(1);
         window.alert(
           `Saved, but the PDF is still about ${mb} MB after compression (limit 10 MB). Quality was reduced as much as possible.`,
         );

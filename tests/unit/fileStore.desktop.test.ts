@@ -104,4 +104,28 @@ describe("fileStore desktop disk backing", () => {
     expect(api.deleteStoredFile).toHaveBeenCalledWith({ id: "att-1" });
     expect(disk.has("att-1")).toBe(false);
   });
+
+  it("throws on a persistent read error instead of reporting the file as missing", async () => {
+    const { installDesktopMock } = await import("../helpers/desktopMock");
+    const { StoredFileReadError } = await import("@/app/lib/fileStore");
+    const mock = installDesktopMock();
+    await putFile("locked", await makePdfFile(1, "locked.pdf"));
+    mock.failNextReads("locked", 50);
+    await expect(getFile("locked")).rejects.toBeInstanceOf(StoredFileReadError);
+  });
+
+  it("recovers from a brief file lock", async () => {
+    const { installDesktopMock } = await import("../helpers/desktopMock");
+    const mock = installDesktopMock();
+    await putFile("blip", await makePdfFile(2, "blip.pdf"));
+    mock.failNextReads("blip", 2);
+    const file = await getFile("blip");
+    expect(file).not.toBeNull();
+  });
+
+  it("returns null only when the file truly does not exist", async () => {
+    const { installDesktopMock } = await import("../helpers/desktopMock");
+    installDesktopMock();
+    expect(await getFile("never-written")).toBeNull();
+  });
 });

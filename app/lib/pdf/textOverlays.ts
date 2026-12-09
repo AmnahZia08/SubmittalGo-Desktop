@@ -64,6 +64,16 @@ export type TextOverlay = {
   borderColor?: string;
   /** Defaults to text when omitted. */
   kind?: OverlayKind;
+  /**
+   * Library asset id for signature/stamp overlays. Prefer this over embedding
+   * `imageBase64` in durable overlay JSON (localStorage quota / remount).
+   */
+  assetId?: string;
+  /**
+   * Key of the placed-image snapshot (app/lib/imageAssets.ts) for overlays kept in
+   * the preview overlay layer. Survives deleting the library asset.
+   */
+  imageRef?: string;
   /** PNG/JPEG payload for signature & stamp overlays (no data: prefix). */
   imageBase64?: string;
   imageMime?: "image/png" | "image/jpeg";
@@ -77,9 +87,14 @@ export function resolveOverlayKind(overlay: Pick<TextOverlay, "kind">): OverlayK
   return overlay.kind ?? "text";
 }
 
-export function isImageOverlay(overlay: Pick<TextOverlay, "kind" | "imageBase64">): boolean {
+export function isImageOverlay(
+  overlay: Pick<TextOverlay, "kind" | "imageBase64" | "assetId" | "imageRef">,
+): boolean {
   const kind = resolveOverlayKind(overlay);
-  return (kind === "signature" || kind === "stamp") && Boolean(overlay.imageBase64);
+  return (
+    (kind === "signature" || kind === "stamp") &&
+    Boolean(overlay.imageBase64 || overlay.assetId || overlay.imageRef)
+  );
 }
 
 export function overlayHasBurnableContent(overlay: TextOverlay): boolean {
@@ -559,8 +574,24 @@ async function drawOverlayOnPage(
 export async function applyTextOverlaysToPdf(
   file: File,
   overlays: TextOverlay[],
+  opts: {
+    /**
+     * Re-encode to stay under 10 MB (rasterizes big files). On by default for
+     * saved/exported files; the live preview turns it off so it never degrades.
+     */
+    compress?: boolean;
+  } = {},
 ): Promise<{ file: File; stillOverLimit: boolean }> {
   const usable = overlays.filter(overlayHasBurnableContent);
+  for (const overlay of usable) {
+    // A stamp/signature whose image bytes are missing would burn as an empty box.
+    // Fail loudly instead of silently dropping it from the document.
+    if (isImageOverlay(overlay) && !overlay.imageBase64) {
+      throw new Error(
+        "A stamp or signature image could not be loaded, so the document was not changed. Please try again.",
+      );
+    }
+  }
   const bytes = new Uint8Array(await file.arrayBuffer());
   const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
   const pageCount = src.getPageCount();
@@ -680,6 +711,9 @@ export async function applyTextOverlaysToPdf(
     }
   }
 
+  if (opts.compress === false) {
+    return { file: edited, stillOverLimit: false };
+  }
   const compressed = await compressPdfUnderMaxBytes(edited);
   return {
     file: compressed.file,

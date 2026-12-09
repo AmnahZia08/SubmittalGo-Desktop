@@ -14,46 +14,24 @@ import { PreviewPageActions } from "./PreviewPageActions";
 import { PAGE_ASPECT, PreviewFrame, usePreviewPageWidth } from "./PreviewFrame";
 import { ReactPdfDocument, ReactPdfPage, ensurePdfWorker } from "./ReactPdf";
 import { VisibleOnScroll } from "./VisibleOnScroll";
-import { isPdfFile } from "../lib/companyDocuments";
-import { getFile, getFileRetry, putFile } from "../lib/fileStore";
+import { putFile } from "../lib/fileStore";
+import type { AttachmentRow, ProjectDetailRow } from "../lib/pdf/generateSubmittalPdf";
+import { asPdfFile } from "../lib/pdf/pdfFiles";
+import { openPdfEditTab, PREVIEW_EDIT_FILE_ID } from "../lib/pdf/pdfEditNav";
 import {
-  generateSubmittalPdf,
-  type AttachmentRow,
-  type ProjectDetailRow,
-} from "../lib/pdf/generateSubmittalPdf";
-import { asPdfFile, getPdfPageCount } from "../lib/pdf/pdfFiles";
-import {
-  openPdfEditTab,
-  clearStagedPreviewEdit,
-  CUSTOM_INDEX_FILE_ID,
-  hasStagedPreviewEditFlag,
-  markStagedPreviewEdit,
-  PREVIEW_EDIT_FILE_ID,
-  subscribePdfEditSaved,
-} from "../lib/pdf/pdfEditNav";
-import {
-  applyStoredOverlayLayerToPdf,
-  hydratePreviewPersistenceFromDisk,
   stashPreviewPageTargets,
+  type PreviewPageTargetSnapshot,
 } from "../lib/pdf/previewOverlayLayer";
+import { buildSubmittalWithEdits } from "../lib/pdf/submittalWithEdits";
 
 const DEBOUNCE_MS = 600;
 
-type PageEditTarget = {
-  /** Opens the attachment PDF when set; otherwise edits the generated preview page. */
-  attachment?: { fileId: string; name: string; page: number };
-  /** Attachment row this generated or file page belongs to. */
-  sectionId?: string;
-  /** Generated title page for an attachment (not a file page). */
-  heading?: boolean;
-};
+type PageEditTarget = PreviewPageTargetSnapshot;
 
 export type SubmittalLivePreviewHandle = {
   scrollToSection: (sectionId: string) => void;
-  /** Current preview PDF when ready (includes burned-in page edits). */
+  /** Current preview PDF when ready (includes the overlay layer). */
   getCurrentFile: () => File | null;
-  /** True when the preview is showing a staged full-PDF edit (not a fresh regenerate). */
-  hasStagedEdits: () => boolean;
 };
 
 type SubmittalLivePreviewProps = {
@@ -61,12 +39,11 @@ type SubmittalLivePreviewProps = {
   attachments: AttachmentRow[];
   /** Bump when attachment bytes change (e.g. after PDF edit). */
   revisionKey?: string;
-  /**
-   * Bump when the staged full-preview PDF was edited (generated pages).
-   * Loads `PREVIEW_EDIT_FILE_ID` from IndexedDB instead of regenerating.
-   */
+  /** Bump after preview-page edits were saved so the preview rebuilds. */
   previewEditTick?: number;
-  /** When true, load and use the custom index PDF from IndexedDB. */
+  /** False until the parent has restored form state; avoids a throwaway build. */
+  formReady?: boolean;
+  /** When true, load and use the custom index PDF from disk. */
   useCustomIndex?: boolean;
   /**
    * Freeze page-width measurement (e.g. while the add-attachment form is open).
@@ -87,6 +64,7 @@ function previewInputKey(
   attachments: AttachmentRow[],
   revisionKey: string,
   useCustomIndex: boolean,
+  previewEditTick: number,
 ) {
   return JSON.stringify({
     projectDetails,
@@ -101,106 +79,8 @@ function previewInputKey(
     })),
     revisionKey,
     useCustomIndex,
+    previewEditTick,
   });
-}
-
-async function buildPageEditTargets(
-  attachments: AttachmentRow[],
-  useCustomIndex: boolean,
-): Promise<PageEditTarget[]> {
-  const targets: PageEditTarget[] = [{}];
-
-  if (useCustomIndex) {
-    const indexFile = await getFile(CUSTOM_INDEX_FILE_ID);
-    if (indexFile && isPdfFile(indexFile)) {
-      try {
-        const count = await getPdfPageCount(indexFile);
-        for (let page = 1; page <= count; page++) {
-          targets.push({
-            attachment: {
-              fileId: CUSTOM_INDEX_FILE_ID,
-              name: indexFile.name || "Document index",
-              page,
-            },
-          });
-        }
-      } catch {
-        targets.push({});
-      }
-    } else {
-      targets.push({});
-    }
-  } else {
-    targets.push({});
-  }
-
-  for (const attachment of attachments) {
-    if (!attachment.hideHeading) {
-      targets.push({ sectionId: attachment.id, heading: true });
-    }
-
-    if (attachment.status === "na") {
-      targets.push({ sectionId: attachment.id });
-      continue;
-    }
-
-    if (attachment.status !== "attached") continue;
-    const stored = await getFile(attachment.id);
-    if (!stored || !isPdfFile(stored)) continue;
-
-    try {
-      const count = await getPdfPageCount(stored);
-      for (let page = 1; page <= count; page++) {
-        targets.push({
-          attachment: {
-            fileId: attachment.id,
-            name: attachment.name || attachment.storedFileName || "Attachment",
-            page,
-          },
-          sectionId: attachment.id,
-        });
-      }
-    } catch {
-      // Skip unreadable files; preview generation will surface errors separately.
-    }
-  }
-
-  return targets;
-}
-
-async function buildFreshPreviewPdf(
-  projectDetails: ProjectDetailRow[],
-  attachments: AttachmentRow[],
-  useCustomIndex: boolean,
-): Promise<{ file: File; targets: PageEditTarget[]; hasLayerEdits: boolean }> {
-  const customIndexFile = useCustomIndex
-    ? await getFile(CUSTOM_INDEX_FILE_ID)
-    : null;
-  const [bytes, targets] = await Promise.all([
-    generateSubmittalPdf({
-      projectDetails,
-      attachments,
-      customIndexFile,
-    }),
-    buildPageEditTargets(attachments, useCustomIndex),
-  ]);
-  const buf = bytes.buffer.slice(
-    bytes.byteOffset,
-    bytes.byteOffset + bytes.byteLength,
-  ) as ArrayBuffer;
-  let nextFile = new File([buf], "submittal-preview.pdf", {
-    type: "application/pdf",
-    lastModified: Date.now(),
-  });
-
-  const applied = await applyStoredOverlayLayerToPdf(nextFile, targets);
-  nextFile = applied.file;
-  if (applied.hasLayerEdits) {
-    await putFile(PREVIEW_EDIT_FILE_ID, asPdfFile(nextFile));
-    await markStagedPreviewEdit();
-  }
-
-  return { file: nextFile, targets, hasLayerEdits: applied.hasLayerEdits };
 }
 
 /**
@@ -216,6 +96,7 @@ export const SubmittalLivePreview = forwardRef<
     attachments,
     revisionKey = "",
     previewEditTick = 0,
+    formReady = true,
     useCustomIndex = false,
     lockPageWidth = false,
     onRemovePage,
@@ -236,8 +117,8 @@ export const SubmittalLivePreview = forwardRef<
   const fileRef = useRef<File | null>(null);
   fileRef.current = file;
   const lastInputKeyRef = useRef<string>("");
-  /** True while the on-screen preview is the staged full-PDF edit (not regenerated). */
-  const stagedEditsRef = useRef(false);
+  /** Generated PDF without overlay edits — handed to the editor. */
+  const cleanFileRef = useRef<File | null>(null);
   const previewDebounceTimerRef = useRef<number | undefined>(undefined);
   const [errorDetail, setErrorDetail] = useState<string | null>(null);
   const pageWidth = usePreviewPageWidth(widthProbeRef, {
@@ -249,37 +130,16 @@ export const SubmittalLivePreview = forwardRef<
     void ensurePdfWorker();
   }, []);
 
-  async function applyEditedPreview(inputKey?: string) {
-    const edited = await getFileRetry(PREVIEW_EDIT_FILE_ID);
-    if (!edited) return false;
-    stagedEditsRef.current = true;
-    await markStagedPreviewEdit();
-    lastInputKeyRef.current =
-      inputKey ??
-      previewInputKey(projectDetails, attachments, revisionKey, useCustomIndex);
-    setFile(asPdfFile(edited));
-    setPageCount(0);
-    setStatus("ready");
-    try {
-      setPageTargets(await buildPageEditTargets(attachments, useCustomIndex));
-    } catch {
-      // Keep the edited PDF even if targets fail to rebuild.
-    }
-    return true;
-  }
-
   useEffect(() => {
-    return subscribePdfEditSaved((msg) => {
-      if (msg.fileId !== PREVIEW_EDIT_FILE_ID) return;
-      // Cancel in-flight regenerate, then show staged PDF.
-      requestIdRef.current += 1;
-      void applyEditedPreview();
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [attachments, useCustomIndex]);
+    if (!formReady) return;
 
-  useEffect(() => {
-    const inputKey = previewInputKey(projectDetails, attachments, revisionKey, useCustomIndex);
+    const inputKey = previewInputKey(
+      projectDetails,
+      attachments,
+      revisionKey,
+      useCustomIndex,
+      previewEditTick,
+    );
     if (inputKey === lastInputKeyRef.current && fileRef.current) return;
 
     const requestId = ++requestIdRef.current;
@@ -288,97 +148,46 @@ export const SubmittalLivePreview = forwardRef<
       previewDebounceTimerRef.current = undefined;
     }
 
-    void (async () => {
-      // Disk → localStorage before reading staged flag / overlay layer (Windows).
-      await hydratePreviewPersistenceFromDisk();
-      if (requestId !== requestIdRef.current) return;
-
-      // True when form data actually changed after we already had a preview.
-      const inputsChanged =
-        lastInputKeyRef.current !== "" && lastInputKeyRef.current !== inputKey;
-      // Prefer burned staged PDF when inputs did not change: after ?edited=
-      // return, or when the durable staged flag is set (survives quit/relaunch).
-      const preferStaged =
-        !inputsChanged &&
-        (previewEditTick > 0 || hasStagedPreviewEditFlag());
-
-      if (preferStaged) {
-        setStatus("loading");
-        setErrorDetail(null);
-        const ok = await applyEditedPreview(inputKey);
-        if (requestId !== requestIdRef.current) return;
-        if (ok) return;
-
-        // Staged PDF missing — try overlay re-apply on a fresh generate.
-        // If that also has nothing, do NOT show a clean regenerate (hides edits).
+    const run = () => {
+      setStatus("loading");
+      setErrorDetail(null);
+      void (async () => {
         try {
-          const { file, targets, hasLayerEdits } = await buildFreshPreviewPdf(
+          const built = await buildSubmittalWithEdits({
             projectDetails,
             attachments,
             useCustomIndex,
-          );
+          });
           if (requestId !== requestIdRef.current) return;
-          if (hasLayerEdits) {
-            lastInputKeyRef.current = inputKey;
-            stagedEditsRef.current = true;
-            setFile(file);
-            setPageCount(0);
-            setPageTargets(targets);
-            setStatus("ready");
-            return;
-          }
+          lastInputKeyRef.current = inputKey;
+          cleanFileRef.current = built.clean;
+          setFile(built.file);
+          setPageCount(0);
+          setPageTargets(built.targets);
+          setStatus("ready");
+        } catch (err) {
+          if (requestId !== requestIdRef.current) return;
+          console.error("[preview] build failed", err);
           setFile(null);
+          cleanFileRef.current = null;
           setPageCount(0);
           setPageTargets([]);
           setErrorDetail(
-            "Saved edits could not be loaded. Try Edit → Save again, or restart the app.",
-          );
-          setStatus("error");
-        } catch {
-          if (requestId !== requestIdRef.current) return;
-          setFile(null);
-          setPageCount(0);
-          setPageTargets([]);
-          setErrorDetail(
-            "Saved edits could not be loaded. Try Edit → Save again, or restart the app.",
+            err instanceof Error && err.message
+              ? `Preview unavailable: ${err.message}`
+              : null,
           );
           setStatus("error");
         }
-        return;
-      }
+      })();
+    };
 
-      // Inputs changed (or first load) — regenerate from form data, then re-apply
-      // any saved generated-page overlays (stamps / text / signatures).
-      previewDebounceTimerRef.current = window.setTimeout(() => {
-        setStatus("loading");
-        setErrorDetail(null);
-        void (async () => {
-          try {
-            const { file, targets, hasLayerEdits } = await buildFreshPreviewPdf(
-              projectDetails,
-              attachments,
-              useCustomIndex,
-            );
-            if (requestId !== requestIdRef.current) return;
-
-            lastInputKeyRef.current = inputKey;
-            stagedEditsRef.current = hasLayerEdits;
-            if (!hasLayerEdits) await clearStagedPreviewEdit();
-            setFile(file);
-            setPageCount(0);
-            setPageTargets(targets);
-            setStatus("ready");
-          } catch {
-            if (requestId !== requestIdRef.current) return;
-            setFile(null);
-            setPageCount(0);
-            setPageTargets([]);
-            setErrorDetail(null);
-            setStatus("error");
-          }
-        })();
-      }, DEBOUNCE_MS);
-    })();
+    // First build (mount / return from the editor) runs at once; typing is debounced.
+    if (!fileRef.current) {
+      run();
+    } else {
+      previewDebounceTimerRef.current = window.setTimeout(run, DEBOUNCE_MS);
+    }
 
     return () => {
       if (previewDebounceTimerRef.current != null) {
@@ -386,8 +195,7 @@ export const SubmittalLivePreview = forwardRef<
         previewDebounceTimerRef.current = undefined;
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectDetails, attachments, revisionKey, useCustomIndex, previewEditTick]);
+  }, [projectDetails, attachments, revisionKey, useCustomIndex, previewEditTick, formReady]);
 
   const scrollToSection = useCallback((sectionId: string) => {
     pendingSectionRef.current = sectionId;
@@ -416,7 +224,6 @@ export const SubmittalLivePreview = forwardRef<
     () => ({
       scrollToSection,
       getCurrentFile: () => fileRef.current,
-      hasStagedEdits: () => stagedEditsRef.current,
     }),
     [scrollToSection],
   );
@@ -433,11 +240,21 @@ export const SubmittalLivePreview = forwardRef<
       return;
     }
 
-    const current = fileRef.current;
-    if (!current) return;
-    await putFile(PREVIEW_EDIT_FILE_ID, asPdfFile(current));
-    // So pdf-edit can map overlays onto stable page roles on save.
-    await stashPreviewPageTargets(pageTargets);
+    const clean = cleanFileRef.current;
+    if (!clean) return;
+    try {
+      // The editor gets the overlay-free PDF and loads this preview's overlays
+      // from the layer as editable items (so they can be moved or deleted).
+      await putFile(PREVIEW_EDIT_FILE_ID, asPdfFile(clean));
+      await stashPreviewPageTargets(pageTargets);
+    } catch (err) {
+      window.alert(
+        err instanceof Error && err.message
+          ? `Could not open the editor: ${err.message}`
+          : "Could not open the editor. Please try again.",
+      );
+      return;
+    }
     openPdfEditTab({
       fileId: PREVIEW_EDIT_FILE_ID,
       returnTo: "/submittal-go",

@@ -3,10 +3,6 @@ import {
   CUSTOM_INDEX_FILE_ID,
   PDF_EDIT_CHANNEL,
   PREVIEW_EDIT_FILE_ID,
-  STAGED_PREVIEW_FLAG_KEY,
-  clearStagedPreviewEdit,
-  hasStagedPreviewEditFlag,
-  markStagedPreviewEdit,
   notifyPdfEditSaved,
   openPdfEditTab,
   subscribePdfEditSaved,
@@ -17,28 +13,6 @@ describe("pdfEditNav constants", () => {
     expect(PREVIEW_EDIT_FILE_ID).toBe("sm-live-preview-edit");
     expect(CUSTOM_INDEX_FILE_ID).toBe("sm-custom-index");
     expect(PDF_EDIT_CHANNEL).toBe("sg-pdf-edit");
-    expect(STAGED_PREVIEW_FLAG_KEY).toBe("sm_staged_preview_v1");
-  });
-});
-
-describe("staged preview durable flag", () => {
-  it("marks and clears the quit-safe localStorage flag", async () => {
-    await clearStagedPreviewEdit();
-    expect(hasStagedPreviewEditFlag()).toBe(false);
-    await markStagedPreviewEdit();
-    expect(hasStagedPreviewEditFlag()).toBe(true);
-    expect(localStorage.getItem(STAGED_PREVIEW_FLAG_KEY)).toBe("1");
-    await clearStagedPreviewEdit();
-    expect(hasStagedPreviewEditFlag()).toBe(false);
-    expect(localStorage.getItem(STAGED_PREVIEW_FLAG_KEY)).toBeNull();
-  });
-
-  it("migrates a legacy sessionStorage flag into localStorage", async () => {
-    await clearStagedPreviewEdit();
-    sessionStorage.setItem(STAGED_PREVIEW_FLAG_KEY, "1");
-    expect(hasStagedPreviewEditFlag()).toBe(true);
-    expect(localStorage.getItem(STAGED_PREVIEW_FLAG_KEY)).toBe("1");
-    expect(sessionStorage.getItem(STAGED_PREVIEW_FLAG_KEY)).toBeNull();
   });
 });
 

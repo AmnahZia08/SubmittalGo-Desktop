@@ -3,9 +3,15 @@ import {
   clearPreviewOverlayLayer,
   loadPreviewOverlayLayer,
   mergePreviewOverlayLayer,
+  OverlayLayerCorruptError,
   overlaysToRoleItems,
+  PREVIEW_OVERLAY_LAYER_KEY,
+  remapPreviewOverlaysAfterPageRemoval,
   remapRoleOverlaysToPages,
+  removePreviewOverlaysForSection,
+  replacePreviewOverlayItemsForRoles,
   roleForPageTarget,
+  rolesForTargets,
   type PreviewPageTargetSnapshot,
 } from "@/app/lib/pdf/previewOverlayLayer";
 import type { TextOverlay } from "@/app/lib/pdf/textOverlays";
@@ -41,6 +47,12 @@ describe("previewOverlayLayer roles", () => {
     ).toBe("att:a1:p2");
   });
 
+  it("prefers the explicit role from the generator page map", () => {
+    expect(roleForPageTarget({ role: "auto-index:2" }, 2)).toBe("auto-index:2");
+    expect(rolesForTargets([{ role: "cover" }, { role: "auto-index" }, { role: "auto-index:2" }]))
+      .toEqual(["cover", "auto-index", "auto-index:2"]);
+  });
+
   it("round-trips overlays across a structure change (new attachment)", async () => {
     const before: PreviewPageTargetSnapshot[] = [
       {},
@@ -64,7 +76,6 @@ describe("previewOverlayLayer roles", () => {
     await mergePreviewOverlayLayer(items);
     expect(loadPreviewOverlayLayer().items).toHaveLength(2);
 
-    // New attachment inserted — cover + heading:a1 still remap.
     const after: PreviewPageTargetSnapshot[] = [
       {},
       {},
@@ -75,54 +86,77 @@ describe("previewOverlayLayer roles", () => {
     ];
 
     const remapped = remapRoleOverlaysToPages(loadPreviewOverlayLayer().items, after);
-    expect(remapped).toHaveLength(2);
-    const cover = remapped.find((o) => o.id === "stamp-1");
-    const heading = remapped.find((o) => o.id === "note-1");
-    expect(cover?.page).toBe(1);
-    expect(heading?.page).toBe(5);
+    expect(remapped.map((o) => [o.id, o.page])).toEqual([
+      ["stamp-1", 1],
+      ["note-1", 5],
+    ]);
   });
 
   it("drops overlays whose role no longer exists", async () => {
     await mergePreviewOverlayLayer([
-      {
-        role: "heading:gone",
-        overlay: textOverlay({ id: "x", page: 2 }),
-      },
+      { role: "heading:gone", overlay: textOverlay({ id: "x", page: 3 }) },
     ]);
-    const remapped = remapRoleOverlaysToPages(loadPreviewOverlayLayer().items, [{}, {}]);
-    expect(remapped).toHaveLength(0);
+    expect(remapRoleOverlaysToPages(loadPreviewOverlayLayer().items, [{}, {}])).toEqual([]);
+    // …but keeps them stored, so they come back if the page returns.
+    expect(loadPreviewOverlayLayer().items).toHaveLength(1);
   });
 
-  it("persists the overlay layer in localStorage across sessionStorage clear", async () => {
+  it("editor save replaces the edited roles: moves and deletions persist", async () => {
+    const targets: PreviewPageTargetSnapshot[] = [{ role: "cover" }, { role: "auto-index" }];
     await mergePreviewOverlayLayer([
-      {
-        role: "cover",
-        overlay: textOverlay({ id: "c1", page: 1, text: "Durable" }),
-      },
+      { role: "cover", overlay: textOverlay({ id: "keep", page: 1, x: 0.1 }) },
+      { role: "cover", overlay: textOverlay({ id: "delete-me", page: 1 }) },
+      { role: "heading:hidden", overlay: textOverlay({ id: "other-role", page: 9 }) },
     ]);
-    sessionStorage.clear();
-    const layer = loadPreviewOverlayLayer();
-    expect(layer.items).toHaveLength(1);
-    expect(layer.items[0]?.overlay.text).toBe("Durable");
+
+    // Editor loaded every overlay for these roles, moved one, deleted another.
+    const edited = [textOverlay({ id: "keep", page: 1, x: 0.5 })];
+    await replacePreviewOverlayItemsForRoles(
+      rolesForTargets(targets),
+      overlaysToRoleItems(edited, targets),
+    );
+
+    const ids = loadPreviewOverlayLayer().items.map((i) => i.overlay.id).sort();
+    expect(ids).toEqual(["keep", "other-role"]);
+    const kept = loadPreviewOverlayLayer().items.find((i) => i.overlay.id === "keep");
+    expect(kept?.overlay.x).toBe(0.5);
   });
 
-  it("migrates a legacy sessionStorage overlay layer into localStorage", async () => {
-    await clearPreviewOverlayLayer();
-    sessionStorage.setItem(
-      "sm_preview_overlay_layer_v1",
-      JSON.stringify({
-        version: 1,
-        items: [
-          {
-            role: "cover",
-            overlay: textOverlay({ id: "legacy", page: 1, text: "From session" }),
-          },
-        ],
-      }),
+  it("removes every overlay of a deleted attachment section", async () => {
+    await mergePreviewOverlayLayer([
+      { role: "cover", overlay: textOverlay({ id: "c", page: 1 }) },
+      { role: "heading:a1", overlay: textOverlay({ id: "h", page: 3 }) },
+      { role: "na:a1", overlay: textOverlay({ id: "n", page: 4 }) },
+      { role: "att:a1:p2", overlay: textOverlay({ id: "p", page: 5 }) },
+      { role: "att:a10:p1", overlay: textOverlay({ id: "other", page: 6 }) },
+    ]);
+    await removePreviewOverlaysForSection("a1");
+    expect(loadPreviewOverlayLayer().items.map((i) => i.overlay.id).sort()).toEqual([
+      "c",
+      "other",
+    ]);
+  });
+
+  it("shifts attachment-page overlays when a page is removed from the file", async () => {
+    await mergePreviewOverlayLayer([
+      { role: "att:f1:p1", overlay: textOverlay({ id: "p1", page: 3 }) },
+      { role: "att:f1:p2", overlay: textOverlay({ id: "p2", page: 4 }) },
+      { role: "att:f1:p3", overlay: textOverlay({ id: "p3", page: 5 }) },
+      { role: "att:f2:p3", overlay: textOverlay({ id: "other", page: 8 }) },
+    ]);
+    await remapPreviewOverlaysAfterPageRemoval("f1", 2);
+    const roles = Object.fromEntries(
+      loadPreviewOverlayLayer().items.map((i) => [i.overlay.id, i.role]),
     );
-    const layer = loadPreviewOverlayLayer();
-    expect(layer.items[0]?.overlay.text).toBe("From session");
-    expect(localStorage.getItem("sm_preview_overlay_layer_v1")).toBeTruthy();
-    expect(sessionStorage.getItem("sm_preview_overlay_layer_v1")).toBeNull();
+    expect(roles).toEqual({ p1: "att:f1:p1", p3: "att:f1:p2", other: "att:f2:p3" });
+  });
+
+  it("refuses to treat a corrupt layer as empty (which would wipe edits on save)", async () => {
+    localStorage.setItem(PREVIEW_OVERLAY_LAYER_KEY, "{not json");
+    expect(() => loadPreviewOverlayLayer()).toThrow(OverlayLayerCorruptError);
+    await expect(
+      mergePreviewOverlayLayer([{ role: "cover", overlay: textOverlay({ id: "n", page: 1 }) }]),
+    ).rejects.toThrow(OverlayLayerCorruptError);
+    expect(localStorage.getItem(PREVIEW_OVERLAY_LAYER_KEY)).toBe("{not json");
   });
 });

@@ -18,6 +18,10 @@ import { getFile } from "../fileStore";
 import { PdfPageAppender } from "./appendPdfPages";
 import { asPdfFile } from "./pdfFiles";
 import { getPdfBytes } from "./pdfBytes";
+import type { PreviewPageTargetSnapshot } from "./previewOverlayLayer";
+
+/** Stored-file id of the optional user-uploaded document index PDF. */
+const CUSTOM_INDEX_STORE_ID = "sm-custom-index";
 
 export type ProjectDetailRow = {
   label: string;
@@ -353,12 +357,37 @@ function StatusMark({
   );
 }
 
+/**
+ * Invisible fixed element that reports which logical page (cover, index,
+ * heading:<id>, na:<id>) each rendered PDF page belongs to — including overflow
+ * pages when a long index or cover wraps onto more than one page.
+ */
+function PageMarker({
+  pageKey,
+  onPage,
+}: {
+  pageKey: string;
+  onPage?: (pageNumber: number, pageKey: string) => void;
+}) {
+  if (!onPage) return null;
+  return (
+    <View
+      fixed
+      render={({ pageNumber }: { pageNumber: number }) => {
+        onPage(pageNumber, pageKey);
+        return null;
+      }}
+    />
+  );
+}
+
 function BaseSubmittalDoc({
   logoDataUrl,
   projectDetails,
   attachments,
   styles,
   includeGeneratedIndex,
+  onPage,
 }: {
   logoDataUrl: string | null;
   projectDetails: ProjectDetailRow[];
@@ -366,6 +395,7 @@ function BaseSubmittalDoc({
   styles: ReturnType<typeof createPdfStyles>;
   /** When false, the auto Document Index page is omitted (caller supplies a custom index PDF). */
   includeGeneratedIndex: boolean;
+  onPage?: (pageNumber: number, pageKey: string) => void;
 }) {
   const details: Array<[string, string]> = (() => {
     const rows = projectDetails
@@ -382,6 +412,7 @@ function BaseSubmittalDoc({
       {/* Cover / project details */}
       <Page size="A4" style={styles.page}>
         <PageBorder styles={styles} />
+        <PageMarker pageKey="cover" onPage={onPage} />
 
         <View style={styles.brandHeader}>
           <View style={styles.brandCopy}>
@@ -415,6 +446,7 @@ function BaseSubmittalDoc({
       {includeGeneratedIndex ? (
         <Page size="A4" style={styles.page}>
           <PageBorder styles={styles} />
+          <PageMarker pageKey="index" onPage={onPage} />
 
           <View style={styles.indexTitleBlock}>
             <Text style={styles.docTitle}>Document Index</Text>
@@ -475,6 +507,7 @@ function BaseSubmittalDoc({
           pages.push(
             <Page key={`${a.id}-heading`} size="A4" style={styles.page}>
               <PageBorder styles={styles} />
+              <PageMarker pageKey={`heading:${a.id}`} onPage={onPage} />
               <Text style={styles.headingPageTitle}>{a.name || "Untitled"}</Text>
               <View style={styles.headingRule} />
             </Page>,
@@ -484,6 +517,7 @@ function BaseSubmittalDoc({
           pages.push(
             <Page key={`${a.id}-na`} size="A4" style={styles.page}>
               <PageBorder styles={styles} />
+              <PageMarker pageKey={`na:${a.id}`} onPage={onPage} />
               <View style={styles.naPageBody}>
                 <Text style={styles.naPageText}>Not applicable</Text>
               </View>
@@ -518,7 +552,31 @@ async function stampPageNumbers(doc: PDFDocument) {
   }
 }
 
-export async function generateSubmittalPdf({
+export type GeneratedSubmittal = {
+  bytes: Uint8Array;
+  /** One entry per output page: stable role + what the page shows. */
+  targets: PreviewPageTargetSnapshot[];
+};
+
+function withSubRole(base: string, subIndex: number): string {
+  return subIndex === 0 ? base : `${base}:${subIndex + 1}`;
+}
+
+export async function generateSubmittalPdf(input: {
+  projectDetails: ProjectDetailRow[];
+  attachments: AttachmentRow[];
+  /** When set, replaces the auto-generated Document Index page. */
+  customIndexFile?: File | null;
+}): Promise<Uint8Array> {
+  return (await generateSubmittalPdfWithTargets(input)).bytes;
+}
+
+/**
+ * Build the submittal PDF and a page map describing every output page. The page
+ * map comes from the same pass that assembles the PDF, so overlay roles can never
+ * drift from the real page layout.
+ */
+export async function generateSubmittalPdfWithTargets({
   projectDetails,
   attachments,
   customIndexFile = null,
@@ -527,16 +585,18 @@ export async function generateSubmittalPdf({
   attachments: AttachmentRow[];
   /** When set, replaces the auto-generated Document Index page. */
   customIndexFile?: File | null;
-}): Promise<Uint8Array> {
+}): Promise<GeneratedSubmittal> {
   await ensurePdfFonts();
   const pdfStyles = createPdfStyles();
 
   const logoDataUrl = await fetchLogoDataUrl();
   const useCustomIndex = Boolean(customIndexFile);
   const appender = new PdfPageAppender();
+  const targets: PreviewPageTargetSnapshot[] = [];
 
   try {
     // 1) Render base pages (cover + optional index + headings) using react-pdf
+    const pageKeys = new Map<number, string>();
     const baseBlob = await pdf(
       <BaseSubmittalDoc
         logoDataUrl={logoDataUrl}
@@ -544,44 +604,100 @@ export async function generateSubmittalPdf({
         attachments={attachments}
         styles={pdfStyles}
         includeGeneratedIndex={!useCustomIndex}
+        onPage={(pageNumber, key) => {
+          if (!pageKeys.has(pageNumber)) pageKeys.set(pageNumber, key);
+        }}
       />,
     ).toBlob();
 
     const baseBytes = new Uint8Array(await baseBlob.arrayBuffer());
     const baseDoc = await PDFDocument.load(baseBytes, { ignoreEncryption: true });
     const outDoc = await PDFDocument.create();
+    const baseCount = baseDoc.getPageCount();
 
-    // Cover
-    if (baseDoc.getPageCount() > 0) {
-      const [cover] = await outDoc.copyPages(baseDoc, [0]);
-      outDoc.addPage(cover);
+    // Group base pages (0-based) by logical page. Fall back to one page per
+    // logical page if the markers did not report every page.
+    const groups = new Map<string, number[]>();
+    let markersComplete = pageKeys.size === baseCount;
+    for (let n = 1; n <= baseCount && markersComplete; n++) {
+      const key = pageKeys.get(n);
+      if (!key) {
+        markersComplete = false;
+        break;
+      }
+      const list = groups.get(key) ?? [];
+      list.push(n - 1);
+      groups.set(key, list);
+    }
+    if (!markersComplete) {
+      groups.clear();
+      const order: string[] = ["cover"];
+      if (!useCustomIndex) order.push("index");
+      for (const a of attachments) {
+        if (!a.hideHeading) order.push(`heading:${a.id}`);
+        if (a.status === "na") order.push(`na:${a.id}`);
+      }
+      order.forEach((key, idx) => {
+        if (idx < baseCount) groups.set(key, [idx]);
+      });
     }
 
-    // Index: custom PDF pages, or the generated Document Index page
-    let nextBasePage = 1;
+    async function copyBaseGroup(
+      key: string,
+      target: (subIndex: number) => PreviewPageTargetSnapshot,
+    ) {
+      const indices = groups.get(key) ?? [];
+      if (indices.length === 0) return;
+      const copied = await outDoc.copyPages(baseDoc, indices);
+      copied.forEach((page, subIndex) => {
+        outDoc.addPage(page);
+        targets.push(target(subIndex));
+      });
+    }
+
+    async function appendFilePages(
+      bytes: Uint8Array,
+      target: (page: number) => PreviewPageTargetSnapshot,
+    ) {
+      const before = outDoc.getPageCount();
+      await appender.appendPages(outDoc, bytes);
+      const added = outDoc.getPageCount() - before;
+      for (let page = 1; page <= added; page++) targets.push(target(page));
+    }
+
+    // Cover
+    await copyBaseGroup("cover", (sub) => ({ role: withSubRole("cover", sub) }));
+
+    // Index: custom PDF pages, or the generated Document Index page(s)
     if (useCustomIndex && customIndexFile && isPdfFile(customIndexFile)) {
-      await appender.appendPages(outDoc, await getPdfBytes(asPdfFile(customIndexFile)));
-    } else if (baseDoc.getPageCount() > 1) {
-      const [indexPage] = await outDoc.copyPages(baseDoc, [1]);
-      outDoc.addPage(indexPage);
-      nextBasePage = 2;
+      const indexName = customIndexFile.name || "Document index";
+      await appendFilePages(
+        await getPdfBytes(asPdfFile(customIndexFile)),
+        (page) => ({
+          role: `att:${CUSTOM_INDEX_STORE_ID}:p${page}`,
+          attachment: { fileId: CUSTOM_INDEX_STORE_ID, name: indexName, page },
+        }),
+      );
+    } else if (!useCustomIndex) {
+      await copyBaseGroup("index", (sub) => ({ role: withSubRole("auto-index", sub) }));
     }
 
     // 2) For each attachment: add its heading page, then NA placeholder or attached PDF pages.
     for (let i = 0; i < attachments.length; i++) {
       const a = attachments[i];
-      if (!a.hideHeading && nextBasePage < baseDoc.getPageCount()) {
-        const [heading] = await outDoc.copyPages(baseDoc, [nextBasePage]);
-        outDoc.addPage(heading);
-        nextBasePage += 1;
+      if (!a.hideHeading) {
+        await copyBaseGroup(`heading:${a.id}`, (sub) => ({
+          role: withSubRole(`heading:${a.id}`, sub),
+          sectionId: a.id,
+          heading: true,
+        }));
       }
 
       if (a.status === "na") {
-        if (nextBasePage < baseDoc.getPageCount()) {
-          const [naPage] = await outDoc.copyPages(baseDoc, [nextBasePage]);
-          outDoc.addPage(naPage);
-          nextBasePage += 1;
-        }
+        await copyBaseGroup(`na:${a.id}`, (sub) => ({
+          role: withSubRole(`na:${a.id}`, sub),
+          sectionId: a.id,
+        }));
         continue;
       }
 
@@ -590,13 +706,18 @@ export async function generateSubmittalPdf({
       const file = await getFile(a.id);
       if (!file || !isPdfFile(file)) continue;
 
-      await appender.appendPages(outDoc, await getPdfBytes(asPdfFile(file)));
+      const name = a.name || a.storedFileName || "Attachment";
+      await appendFilePages(await getPdfBytes(asPdfFile(file)), (page) => ({
+        role: `att:${a.id}:p${page}`,
+        attachment: { fileId: a.id, name, page },
+        sectionId: a.id,
+      }));
     }
 
     // 3) Number every page using the final total (includes attachment content).
     await stampPageNumbers(outDoc);
 
-    return await outDoc.save();
+    return { bytes: await outDoc.save(), targets };
   } finally {
     await appender.destroy();
   }

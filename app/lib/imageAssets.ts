@@ -12,6 +12,7 @@ import {
   deleteDiskRecord,
   isDiskStoreAvailable,
   listDiskRecords,
+  readDiskRecord,
   writeDiskRecord,
 } from "./desktop/diskRecordStore";
 
@@ -513,6 +514,15 @@ async function migrateImageAssetsIdbToDiskIfNeeded(): Promise<ImageAsset[]> {
   for (const asset of legacy) {
     await persistImageAssetToDisk(asset);
   }
+  // Disk is the only store on desktop now; drop the legacy copies so a later
+  // "delete all" on disk cannot be resurrected from IndexedDB.
+  try {
+    await runReadwrite((store) => {
+      for (const asset of legacy) store.delete(asset.id);
+    });
+  } catch {
+    // ignore
+  }
   disk = await listImageAssetsFromDisk();
   return disk;
 }
@@ -524,6 +534,46 @@ export async function listImageAssets(kind: ImageAssetKind): Promise<ImageAsset[
   }
   const all = await listImageAssetsFromIdb();
   return all.filter((a) => a.kind === kind).sort((a, b) => b.addedAt - a.addedAt);
+}
+
+/** Load one library asset by id (disk-first on desktop). */
+export async function getImageAsset(id: string): Promise<ImageAsset | null> {
+  if (!id) return null;
+  if (isDiskStoreAvailable()) {
+    // Read errors propagate: a locked file must not look like a deleted stamp.
+    {
+      const row = await readDiskRecord(IMAGE_DISK_PREFIX, id);
+      if (row) {
+        const kind = row.record.kind;
+        const addedAt = row.record.addedAt;
+        const name =
+          typeof row.record.name === "string" && row.record.name
+            ? row.record.name
+            : row.name;
+        if (
+          (kind === "signature" || kind === "stamp") &&
+          typeof addedAt === "number"
+        ) {
+          return {
+            id,
+            kind,
+            name,
+            mimeType: "image/png",
+            dataBase64: row.dataBase64,
+            addedAt,
+          };
+        }
+      }
+    }
+  }
+  try {
+    const row = await runStore<ImageAsset | undefined>("readonly", (store) =>
+      store.get(id),
+    );
+    return row && isImageAsset(row) ? row : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function addImageAssets(
@@ -571,13 +621,6 @@ export async function addImageAssets(
     for (const asset of prepared) {
       await persistImageAssetToDisk(asset);
     }
-    try {
-      await runReadwrite((store) => {
-        for (const asset of prepared) store.put(asset);
-      });
-    } catch {
-      // Disk is source of truth on desktop.
-    }
     return prepared;
   }
 
@@ -617,4 +660,52 @@ export async function measurePngBase64(
     img.onerror = () => reject(new Error("Could not read image."));
     img.src = `data:image/png;base64,${dataBase64}`;
   });
+}
+
+/**
+ * Placed-overlay image snapshots.
+ *
+ * A stamp/signature placed on a generated page keeps its own copy of the PNG so
+ * deleting (or replacing) the library asset never blanks pages that already use
+ * it. Keyed by asset id: the library never mutates an asset's bytes in place.
+ */
+const OVERLAY_IMAGE_DISK_PREFIX = "ovimg";
+const overlayImageCache = new Map<string, string>();
+
+export async function saveOverlayImageSnapshot(
+  key: string,
+  dataBase64: string,
+): Promise<void> {
+  if (!key || !dataBase64) return;
+  if (overlayImageCache.get(key) === dataBase64) return;
+  if (isDiskStoreAvailable()) {
+    const existing = await readDiskRecord(OVERLAY_IMAGE_DISK_PREFIX, key);
+    if (!existing || existing.dataBase64 !== dataBase64) {
+      await writeDiskRecord({
+        prefix: OVERLAY_IMAGE_DISK_PREFIX,
+        id: key,
+        dataBase64,
+        name: `${key}.png`,
+        type: "image/png",
+        record: { kind: "overlay-image" },
+      });
+    }
+  }
+  overlayImageCache.set(key, dataBase64);
+}
+
+export async function getOverlayImageSnapshot(key: string): Promise<string | null> {
+  if (!key) return null;
+  const cached = overlayImageCache.get(key);
+  if (cached) return cached;
+  if (!isDiskStoreAvailable()) return null;
+  const row = await readDiskRecord(OVERLAY_IMAGE_DISK_PREFIX, key);
+  if (!row?.dataBase64) return null;
+  overlayImageCache.set(key, row.dataBase64);
+  return row.dataBase64;
+}
+
+/** Test helper. */
+export function resetOverlayImageCacheForTests() {
+  overlayImageCache.clear();
 }

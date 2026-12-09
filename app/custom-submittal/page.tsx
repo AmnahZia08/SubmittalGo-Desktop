@@ -26,6 +26,7 @@ import { asPdfFile, getPdfPageCount, mergeSelectedFiles } from "../lib/pdf/pdfFi
 import { getPdfBytes } from "../lib/pdf/pdfBytes";
 import { openPdfEditTab, subscribePdfEditSaved } from "../lib/pdf/pdfEditNav";
 import { useBodyScrollLock } from "../lib/useBodyScrollLock";
+import { readState, removeState, writeStateSoon } from "../lib/durableState";
 import {
   CUSTOM_STORAGE_KEY,
   type PersistedCustomSubmittal,
@@ -212,6 +213,7 @@ function CustomSubmittalInner() {
   const [templateStoreId, setTemplateStoreId] = useState<string | null>(null);
   const [nodes, setNodes] = useState<PageNode[]>([]);
   const [hydrated, setHydrated] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
   const [isLoadingTemplate, setIsLoadingTemplate] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
@@ -248,7 +250,7 @@ function CustomSubmittalInner() {
     let cancelled = false;
     void (async () => {
       try {
-        const raw = localStorage.getItem(CUSTOM_STORAGE_KEY);
+        const raw = readState(CUSTOM_STORAGE_KEY);
         if (!raw) {
           if (!cancelled) setHydrated(true);
           return;
@@ -298,10 +300,16 @@ function CustomSubmittalInner() {
           }
         }
         setNodes(restoredNodes);
-      } catch {
-        // Ignore corrupt storage and start fresh.
-      } finally {
         if (!cancelled) setHydrated(true);
+      } catch (err) {
+        // Do NOT mark hydrated: that would save an empty workspace over the
+        // stored one. A file that is temporarily unreadable must not erase pages.
+        console.error("[custom] restore failed", err);
+        if (!cancelled) {
+          setRestoreError(
+            "Your saved custom submittal could not be loaded right now. Nothing was deleted — please restart Submittal Go.",
+          );
+        }
       }
     })();
     return () => {
@@ -321,7 +329,7 @@ function CustomSubmittalInner() {
         sourceName,
       })),
     };
-    localStorage.setItem(CUSTOM_STORAGE_KEY, JSON.stringify(payload));
+    writeStateSoon(CUSTOM_STORAGE_KEY, JSON.stringify(payload));
   }, [hydrated, nodes, templateStoreId, templateFile]);
 
   const applyEditedFile = useCallback(async (fileId: string, nodeId?: string) => {
@@ -528,7 +536,9 @@ function CustomSubmittalInner() {
     setIsInserting(false);
     setInsertModalOpen(false);
     setInsertAfterIndex(null);
-    localStorage.removeItem(CUSTOM_STORAGE_KEY);
+    await removeState(CUSTOM_STORAGE_KEY).catch((err) =>
+      console.error("[custom] failed to clear saved workspace", err),
+    );
     const extra = (await listFileKeys()).filter(
       (id) => id.startsWith("cs-edit-") || id.startsWith("cs-doc-"),
     );
@@ -548,6 +558,9 @@ function CustomSubmittalInner() {
       <div className="sg-page">
         <AppHeader active="custom" />
         <div className="sg-shell sg-shell-fluid flex min-h-0 flex-1 flex-col">
+          {restoreError ? (
+            <div className="sg-alert sg-alert-error mb-2">{restoreError}</div>
+          ) : null}
           <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(15rem,min(48vw,28rem))] items-stretch gap-4">
             <div className="flex min-h-0 min-w-0 flex-col gap-2 overflow-x-auto overflow-y-auto">
             <div className="sg-panel flex flex-col gap-3">
