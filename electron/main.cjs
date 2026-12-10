@@ -181,6 +181,22 @@ function stopProductionServer() {
   nextServerProcess = null;
 }
 
+/** Append one line to userData/logs/crash.log (best effort). */
+function logCrash(kind, details) {
+  const line = `${new Date().toISOString()} ${kind} ${JSON.stringify(details ?? {})}\n`;
+  console.error(`[crash] ${line.trim()}`);
+  try {
+    const dir = path.join(app.getPath("userData"), "logs");
+    fsSync.mkdirSync(dir, { recursive: true });
+    fsSync.appendFileSync(path.join(dir, "crash.log"), line);
+  } catch {
+    // ignore
+  }
+}
+
+/** Reloads after renderer crashes, capped so a crash loop cannot spin forever. */
+const recentRendererReloads = [];
+
 function createWindow(loadUrl) {
   const icon = resolveWindowIconPath();
   mainWindow = new BrowserWindow({
@@ -200,6 +216,20 @@ function createWindow(loadUrl) {
 
   mainWindow.on("closed", () => {
     mainWindow = null;
+  });
+
+  // If the page's process dies (out of memory, GPU driver fault, …) reload it.
+  // All app data is on disk, so the user lands back where they were.
+  mainWindow.webContents.on("render-process-gone", (_event, details) => {
+    logCrash("render-process-gone", details);
+    if (!details || details.reason === "clean-exit") return;
+    const now = Date.now();
+    while (recentRendererReloads.length && now - recentRendererReloads[0] > 60_000) {
+      recentRendererReloads.shift();
+    }
+    if (recentRendererReloads.length >= 3) return;
+    recentRendererReloads.push(now);
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.reload();
   });
 
   void mainWindow.loadURL(loadUrl);
@@ -280,6 +310,11 @@ app.on("before-quit", (event) => {
     stopProductionServer();
     app.quit();
   })();
+});
+
+// GPU / utility process crashes (the window flickers when the GPU process restarts).
+app.on("child-process-gone", (_event, details) => {
+  logCrash("child-process-gone", details);
 });
 
 app.on("window-all-closed", () => {

@@ -144,4 +144,12 @@ describe("electron/main.cjs IPC wiring", () => {
     (electronStub.dialog.showMessageBox as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ response: 0 });
     expect(await confirm({ sender }, { message: "x" })).toEqual({ ok: true, confirmed: false });
   });
+
+  it("logs GPU process crashes to userData/logs/crash.log", () => {
+    const { appEvents } = loadMain(dir);
+    appEvents.get("child-process-gone")!({}, { type: "GPU", reason: "crashed", exitCode: -1 });
+    const log = fs.readFileSync(path.join(dir, "logs", "crash.log"), "utf8");
+    expect(log).toContain("child-process-gone");
+    expect(log).toContain('"type":"GPU"');
+  });
 });

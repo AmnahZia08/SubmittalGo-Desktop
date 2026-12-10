@@ -1,14 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getPdfBytes } from "../lib/pdf/pdfBytes";
-import {
-  acquirePdfDocumentParam,
-  canUseBlobUrls,
-  pdfDocumentParam,
-  retryPdfDocumentParam,
-} from "./pdfDocumentSource";
-import { ReactPdfDocument, ReactPdfPage, ensurePdfWorker } from "./ReactPdf";
+import { getPdfPageImage, retainPdfDocument } from "../lib/pdf/pdfPageImages";
 
 export { ensurePdfWorker } from "./ReactPdf";
 
@@ -25,25 +19,17 @@ type PdfThumbProps = {
   fit?: "thumb" | "page";
 };
 
-type PdfSource = {
-  /** Browser File this source was built from (identity for reorder / skip-reload). */
+type Shown = {
+  /** File prop this image was requested for. */
   file: File;
-  /** Bytes of the shown PDF (read-only; used to detect identical replacements). */
-  master: Uint8Array;
-  /** The Blob pdf.js loads from (stays the first File when bytes are unchanged). */
-  urlFile: Blob;
-  /**
-   * Stable value for `<Document file={docFile} />`: a `{ url }` (blob: URL) that
-   * pdf.js can reload any number of times. A `{ data }` buffer would be detached
-   * by the pdf.js worker after the first load and fail on any reload.
-   */
-  docFile: { url: string } | { data: Uint8Array };
+  /** Blob actually rendered (stays the first File when bytes are unchanged). */
+  renderFile: Blob;
+  pageNumber: number;
+  width: number;
+  url: string;
+  /** Page width / height. */
+  aspect: number;
 };
-
-function docFileFor(urlFile: Blob, master: Uint8Array): PdfSource["docFile"] {
-  // Fallback (no blob URLs, e.g. some test environments): disposable copy.
-  return canUseBlobUrls() ? pdfDocumentParam(urlFile) : { data: master.slice() };
-}
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) return false;
@@ -54,12 +40,15 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 /**
- * Client-side first-page (or any page) PDF thumbnail via react-pdf / pdf.js.
- * Accepts a browser `File`/`Blob` — works for IndexedDB-stored attachments.
+ * First-page (or any page) PDF thumbnail.
  *
- * Keeps the previous frame while a replacement File loads so reorder does not
- * flash empty thumbs. Uses a stable Document `file` prop so parent re-renders
- * (drag-reorder) do not re-parse into a detached ArrayBuffer.
+ * Renders through app/lib/pdf/pdfPageImages.ts: one shared pdf.js document per
+ * file and a cached image per page/size, shown as a plain <img>. No canvas stays
+ * alive per thumbnail, so long Custom documents no longer exhaust graphics
+ * memory (black thumbnails / window flicker on Windows).
+ *
+ * Keeps the previous image while a replacement loads so reorder and resizing
+ * never flash empty, and skips re-rendering when a new File has identical bytes.
  */
 export function PdfThumb({
   file,
@@ -69,77 +58,68 @@ export function PdfThumb({
   showPageLabel = false,
   fit = "thumb",
 }: PdfThumbProps) {
-  const [source, setSource] = useState<PdfSource | null>(null);
-  const [failed, setFailed] = useState(false);
-  const sourceRef = useRef<PdfSource | null>(null);
-  const recoverAttemptsRef = useRef(0);
-  sourceRef.current = source;
-
+  const [shown, setShown] = useState<Shown | null>(null);
+  /** The file/page whose render failed (so a new request clears it implicitly). */
+  const [failedFor, setFailedFor] = useState<{ file: File; pageNumber: number } | null>(null);
+  const shownRef = useRef<Shown | null>(null);
   useEffect(() => {
-    void ensurePdfWorker();
-  }, []);
+    shownRef.current = shown;
+  }, [shown]);
 
   useEffect(() => {
     let cancelled = false;
-    // Same File instance (e.g. drag-reorder) — keep current bitmap, do not blank.
-    if (sourceRef.current?.file === file) {
-      setFailed(false);
-      return;
-    }
 
-    setFailed(false);
-    recoverAttemptsRef.current = 0;
-    void getPdfBytes(file)
-      .then((bytes) => {
-        if (cancelled) return;
-        // A different File with identical bytes (e.g. re-read from storage after
-        // a save): keep the rendered page instead of re-parsing the same PDF.
-        const current = sourceRef.current;
-        if (current && sameBytes(current.master, bytes)) {
-          setSource({ ...current, file });
-          return;
+    void (async () => {
+      // Same bytes as what is shown (e.g. re-read after a save): reuse its render.
+      let renderFile: Blob = file;
+      const current = shownRef.current;
+      if (current && current.file !== file) {
+        try {
+          const [a, b] = await Promise.all([
+            getPdfBytes(current.renderFile),
+            getPdfBytes(file),
+          ]);
+          if (sameBytes(a, b)) renderFile = current.renderFile;
+        } catch {
+          // fall through and render the new file
         }
-        setSource({
-          file,
-          master: bytes,
-          urlFile: file,
-          docFile: docFileFor(file, bytes),
-        });
-      })
-      .catch(() => {
-        if (!cancelled) setFailed(true);
-      });
+      }
+      if (cancelled) return;
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const image = await getPdfPageImage(renderFile, pageNumber, width);
+          if (cancelled) return;
+          setShown({ file, renderFile, pageNumber, width, url: image.url, aspect: image.aspect });
+          return;
+        } catch (err) {
+          if (cancelled) return;
+          if (attempt === 1) {
+            console.error("[PdfThumb] render failed", err);
+            setFailedFor({ file, pageNumber });
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 300));
+          if (cancelled) return;
+        }
+      }
+    })();
+
     return () => {
       cancelled = true;
     };
-  }, [file]);
+  }, [file, pageNumber, width]);
 
-  // Keep the blob: URL alive while this thumbnail shows it.
-  const urlFile = source?.urlFile ?? null;
+  // Keep the shared document/images alive while this thumbnail shows them.
+  const renderFile = shown?.renderFile ?? null;
   useEffect(() => {
-    if (!urlFile || !canUseBlobUrls()) return;
-    return acquirePdfDocumentParam(urlFile);
-  }, [urlFile]);
-
-  const recoverDetachedBuffer = useCallback(() => {
-    const current = sourceRef.current;
-    if (!current || recoverAttemptsRef.current >= 2) {
-      setFailed(true);
-      return;
-    }
-    recoverAttemptsRef.current += 1;
-    // Retry the load with a fresh param object (same bytes).
-    setSource({
-      ...current,
-      docFile: canUseBlobUrls()
-        ? retryPdfDocumentParam(current.urlFile)
-        : { data: current.master.slice() },
-    });
-    setFailed(false);
-  }, []);
+    if (!renderFile) return;
+    return retainPdfDocument(renderFile);
+  }, [renderFile]);
 
   const thumbHeight = Math.round(width * (180 / 130));
-  const placeholderHeight = fit === "page" ? Math.round(width * 1.294) : thumbHeight;
+  const pageHeight = shown ? Math.round(width / Math.max(0.1, shown.aspect)) : Math.round(width * 1.294);
+  const placeholderHeight = fit === "page" ? pageHeight : thumbHeight;
   const placeholder = (
     <div
       className="animate-pulse rounded-lg bg-[var(--sg-accent-soft)]"
@@ -147,17 +127,46 @@ export function PdfThumb({
     />
   );
 
-  const page = (
-    <ReactPdfPage
-      pageNumber={pageNumber}
-      width={width}
-      renderAnnotationLayer={false}
-      renderTextLayer={false}
-      loading={placeholder}
-    />
-  );
+  const showError =
+    failedFor != null && failedFor.file === file && failedFor.pageNumber === pageNumber;
 
-  const showError = failed && (source == null || source.file === file);
+  let body: React.ReactNode;
+  if (showError) {
+    body = (
+      <div
+        className="flex items-center justify-center rounded-lg bg-[var(--sg-warn-soft)] p-2 text-center text-[10px] text-[var(--sg-warn)]"
+        style={{ width, height: placeholderHeight }}
+      >
+        Preview unavailable
+      </div>
+    );
+  } else if (!shown) {
+    body = placeholder;
+  } else if (fit === "page") {
+    body = (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img
+        src={shown.url}
+        alt=""
+        draggable={false}
+        className="block select-none"
+        style={{ width, height: pageHeight }}
+      />
+    );
+  } else {
+    body = (
+      <div className="flex items-center justify-center" style={{ width, minHeight: thumbHeight }}>
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={shown.url}
+          alt=""
+          draggable={false}
+          className="block max-w-full select-none"
+          style={{ width, height: Math.round(width / Math.max(0.1, shown.aspect)) }}
+        />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -166,42 +175,7 @@ export function PdfThumb({
         "shrink-0 overflow-hidden rounded-[0.75rem] border border-[var(--sg-line)] bg-white"
       }
     >
-      {showError && source == null ? (
-        <div
-          className="flex items-center justify-center rounded-lg bg-[var(--sg-warn-soft)] p-2 text-center text-[10px] text-[var(--sg-warn)]"
-          style={{ width, height: placeholderHeight }}
-        >
-          Preview unavailable
-        </div>
-      ) : source == null ? (
-        placeholder
-      ) : (
-        <ReactPdfDocument
-          // Stable reference — do not wrap as `{ data: source.data }` inline.
-          file={source.docFile}
-          loading={source.file === file ? placeholder : null}
-          onLoadError={recoverDetachedBuffer}
-          error={
-            <div
-              className="flex items-center justify-center rounded-lg bg-[var(--sg-warn-soft)] p-2 text-center text-[10px] text-[var(--sg-warn)]"
-              style={{ width, height: placeholderHeight }}
-            >
-              Preview unavailable
-            </div>
-          }
-        >
-          {fit === "page" ? (
-            page
-          ) : (
-            <div
-              className="flex items-center justify-center"
-              style={{ width, minHeight: thumbHeight }}
-            >
-              {page}
-            </div>
-          )}
-        </ReactPdfDocument>
-      )}
+      {body}
       {showPageLabel ? (
         <div className="truncate px-1 py-1 text-center text-[10px] text-[var(--sg-muted)]">
           Page {pageNumber}
