@@ -95,14 +95,15 @@ git push origin v0.1.0
 ```
 
 3. GitHub Actions (`.github/workflows/release.yml`) will:
-   - Build the **macOS** installer on a Mac runner
-   - Build the **Windows** installer on a Windows runner
-   - Attach both files to a new **GitHub Release** for that tag
+   - Build the **Windows** installer on a Windows runner (**required** — this gates the Release)
+   - Build the **macOS** installer on a Mac runner (best-effort; Mac failure does not block shipping)
+   - Attach available installers to a new **GitHub Release** for that tag when Windows succeeds
 
 4. Open **https://github.com/AmnahZia08/SubmittalGo-Desktop/releases** and download the installers.
 
 ### Notes for beginners
 
 - You need a tag like `v0.1.0` — that is what triggers the release build.
+- Windows is the priority target: a Release is published as soon as the Windows build succeeds.
 - Mac/Windows builds run in the cloud; you do not need a Windows PC to ship a Windows installer.
 - Unsigned builds may show Gatekeeper (Mac) or SmartScreen (Windows) warnings. Friends can still open them; public distribution usually needs paid code-signing certificates later.
