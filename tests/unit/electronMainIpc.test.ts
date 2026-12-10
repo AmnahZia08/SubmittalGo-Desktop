@@ -116,7 +116,9 @@ describe("electron/main.cjs IPC wiring", () => {
     const preventDefault = vi.fn();
     appEvents.get("before-quit")!({ preventDefault });
     expect(preventDefault).toHaveBeenCalled();
-    await vi.waitFor(() => expect(app.quit).toHaveBeenCalled());
+    // Windows CI: Defender scans the new file and a locked rename is retried for
+    // up to ~2s, so allow well past the default 1s (the app itself caps at 15s).
+    await vi.waitFor(() => expect(app.quit).toHaveBeenCalled(), { timeout: 20_000, interval: 50 });
     expect(fs.existsSync(path.join(dir, "stored-files", "big.bin"))).toBe(true);
 
     // Second before-quit (from app.quit) proceeds without blocking.
