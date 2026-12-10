@@ -17,6 +17,21 @@ describe("pdfEditNav constants", () => {
 });
 
 describe("openPdfEditTab", () => {
+  it("uses in-app navigation when given (no full page reload)", () => {
+    const assign = vi.fn();
+    vi.stubGlobal("location", { ...window.location, assign });
+    const navigate = vi.fn();
+    openPdfEditTab({ fileId: "att-1", returnTo: "/custom-submittal", page: 2 }, navigate);
+    expect(assign).not.toHaveBeenCalled();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    const href = String(navigate.mock.calls[0]![0]);
+    expect(href.startsWith("/pdf-edit?")).toBe(true);
+    const params = new URLSearchParams(href.slice("/pdf-edit?".length));
+    expect(params.get("fileId")).toBe("att-1");
+    expect(params.get("returnTo")).toBe("/custom-submittal");
+    expect(params.get("page")).toBe("2");
+  });
+
   it("navigates in the same window with query params", () => {
     const assign = vi.fn();
     vi.stubGlobal("location", {

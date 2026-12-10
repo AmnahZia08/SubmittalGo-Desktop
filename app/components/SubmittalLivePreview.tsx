@@ -12,11 +12,13 @@ import { PagePreviewModal } from "./PagePreviewModal";
 import { PreviewErrorBoundary } from "./PreviewErrorBoundary";
 import { PreviewPageActions } from "./PreviewPageActions";
 import { PAGE_ASPECT, PreviewFrame, usePreviewPageWidth } from "./PreviewFrame";
-import { ReactPdfDocument, ReactPdfPage, ensurePdfWorker } from "./ReactPdf";
+import { PdfThumb } from "./PdfThumb";
+import { ensurePdfWorker } from "./ReactPdf";
 import { VisibleOnScroll } from "./VisibleOnScroll";
 import { putFile } from "../lib/fileStore";
 import type { AttachmentRow, ProjectDetailRow } from "../lib/pdf/generateSubmittalPdf";
 import { asPdfFile } from "../lib/pdf/pdfFiles";
+import { useRouter } from "next/navigation";
 import { openPdfEditTab, PREVIEW_EDIT_FILE_ID } from "../lib/pdf/pdfEditNav";
 import {
   stashPreviewPageTargets,
@@ -103,8 +105,8 @@ export const SubmittalLivePreview = forwardRef<
   },
   ref,
 ) {
+  const router = useRouter();
   const [file, setFile] = useState<File | null>(null);
-  const [pageCount, setPageCount] = useState(0);
   const [pageTargets, setPageTargets] = useState<PageEditTarget[]>([]);
   const [status, setStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [previewPage, setPreviewPage] = useState<number | null>(null);
@@ -162,7 +164,6 @@ export const SubmittalLivePreview = forwardRef<
           lastInputKeyRef.current = inputKey;
           cleanFileRef.current = built.clean;
           setFile(built.file);
-          setPageCount(0);
           setPageTargets(built.targets);
           setStatus("ready");
         } catch (err) {
@@ -170,7 +171,6 @@ export const SubmittalLivePreview = forwardRef<
           console.error("[preview] build failed", err);
           setFile(null);
           cleanFileRef.current = null;
-          setPageCount(0);
           setPageTargets([]);
           setErrorDetail(
             err instanceof Error && err.message
@@ -217,7 +217,7 @@ export const SubmittalLivePreview = forwardRef<
   useEffect(() => {
     if (!pendingSectionRef.current) return;
     scrollToSection(pendingSectionRef.current);
-  }, [pageCount, file, scrollToSection]);
+  }, [pageTargets, file, scrollToSection]);
 
   useImperativeHandle(
     ref,
@@ -236,7 +236,7 @@ export const SubmittalLivePreview = forwardRef<
         returnTo: "/submittal-go",
         name: target.attachment.name,
         page: target.attachment.page,
-      });
+      }, (href) => router.push(href));
       return;
     }
 
@@ -260,7 +260,7 @@ export const SubmittalLivePreview = forwardRef<
       returnTo: "/submittal-go",
       name: "Submittal preview",
       page: pageNumber,
-    });
+    }, (href) => router.push(href));
   }
 
   const pageHeight = Math.round(pageWidth * PAGE_ASPECT);
@@ -290,20 +290,23 @@ export const SubmittalLivePreview = forwardRef<
           </div>
         ) : null}
 
-        {file ? (
-          <ReactPdfDocument
-            key={file.lastModified}
-            file={file}
-            onLoadSuccess={({ numPages }) => setPageCount(numPages)}
-            loading={pagePlaceholder}
-            error={<div className="sg-alert sg-alert-error text-xs">Preview unavailable</div>}
-          >
-            {Array.from({ length: pageCount }, (_, i) => {
+        {status === "loading" && file ? (
+          <div className="sticky top-0 z-10 mb-2 text-center text-[11px] text-[var(--sg-muted)]">
+            Updating…
+          </div>
+        ) : null}
+
+        {file
+          ? pageTargets.map((target, i) => {
               const pageNumber = i + 1;
-              const sectionId = pageTargets[i]?.sectionId;
+              const sectionId = target?.sectionId;
+              // Keyed by what the page shows (not by file version), so each page
+              // keeps its current image until the rebuilt one is ready — the
+              // preview never blanks while it updates.
+              const pageKey = target?.role ?? `page-${pageNumber}`;
               return (
                 <div
-                  key={`${file.lastModified}-${pageNumber}`}
+                  key={pageKey}
                   data-preview-section={sectionId}
                   className="mb-3 w-full last:mb-0"
                 >
@@ -317,12 +320,12 @@ export const SubmittalLivePreview = forwardRef<
                         className="flex w-full items-center justify-center"
                         style={{ minHeight: pageHeight }}
                       >
-                        <ReactPdfPage
+                        <PdfThumb
+                          file={file}
                           pageNumber={pageNumber}
                           width={pageWidth}
-                          renderAnnotationLayer={false}
-                          renderTextLayer={false}
-                          loading={pagePlaceholder}
+                          fit="page"
+                          className="block"
                         />
                       </div>
                     </VisibleOnScroll>
@@ -331,9 +334,8 @@ export const SubmittalLivePreview = forwardRef<
                       onView={() => setPreviewPage(pageNumber)}
                       onEdit={() => void editPreviewPage(pageNumber)}
                       onRemove={
-                        pageTargets[i]?.attachment || pageTargets[i]?.heading
+                        target?.attachment || target?.heading
                           ? () => {
-                              const target = pageTargets[i];
                               onRemovePage?.({
                                 fileId: target?.attachment?.fileId,
                                 page: target?.attachment?.page,
@@ -350,17 +352,13 @@ export const SubmittalLivePreview = forwardRef<
                   </div>
                 </div>
               );
-            })}
-          </ReactPdfDocument>
-        ) : null}
+            })
+          : null}
 
         {status === "ready" && !file ? (
           <div className="sg-empty text-xs">No pages to preview yet.</div>
         ) : null}
 
-        {status === "loading" && file ? (
-          <div className="text-center text-[11px] text-[var(--sg-muted)]">Updating…</div>
-        ) : null}
       </PreviewFrame>
       {file && previewPage != null ? (
         <PagePreviewModal

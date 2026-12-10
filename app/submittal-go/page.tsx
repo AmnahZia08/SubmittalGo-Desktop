@@ -248,7 +248,7 @@ function SubmittalMakerInner() {
       fileId: row.id,
       returnTo: "/submittal-go",
       name: row.name || row.storedFileName || "Attachment",
-    });
+    }, (href) => router.push(href));
   }
 
   const addFormCanSave = useMemo(() => {

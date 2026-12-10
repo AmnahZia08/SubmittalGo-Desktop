@@ -387,7 +387,7 @@ function CustomSubmittalInner() {
         nodeId: node.id,
         name: node.sourceName,
         page: node.pageNumber,
-      });
+      }, (href) => router.push(href));
     } catch {
       setEditingNodeId(null);
     }

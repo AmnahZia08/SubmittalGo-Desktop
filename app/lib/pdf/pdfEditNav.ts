@@ -16,13 +16,21 @@ export type PdfEditSavedMessage = {
   nodeId?: string;
 };
 
-export function openPdfEditTab(opts: {
-  fileId: string;
-  returnTo: string;
-  name?: string;
-  nodeId?: string;
-  page?: number;
-}) {
+export function openPdfEditTab(
+  opts: {
+    fileId: string;
+    returnTo: string;
+    name?: string;
+    nodeId?: string;
+    page?: number;
+  },
+  /**
+   * In-app navigation (Next `router.push`). Keeps the app loaded, so files,
+   * parsed PDFs and rendered pages already in memory survive the trip to the
+   * editor and back. Falls back to a full page load when not given.
+   */
+  navigate?: (href: string) => void,
+) {
   const params = new URLSearchParams();
   params.set("fileId", opts.fileId);
   params.set("returnTo", opts.returnTo);
@@ -30,7 +38,12 @@ export function openPdfEditTab(opts: {
   if (opts.nodeId) params.set("nodeId", opts.nodeId);
   if (opts.page != null && opts.page > 0) params.set("page", String(opts.page));
   // Same window — desktop should not spawn a second Electron/browser window.
-  window.location.assign(`/pdf-edit?${params.toString()}`);
+  const href = `/pdf-edit?${params.toString()}`;
+  if (navigate) {
+    navigate(href);
+    return;
+  }
+  window.location.assign(href);
 }
 
 export function notifyPdfEditSaved(fileId: string, nodeId?: string) {
