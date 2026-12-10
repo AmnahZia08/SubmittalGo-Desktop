@@ -914,6 +914,9 @@ function PdfEditInner() {
                 >
                   <div className="overflow-hidden rounded-[1rem]">
                     <PdfThumb
+                      // New page → fresh view: never show the previous page
+                      // under this page's overlays while it loads.
+                      key={page}
                       file={file}
                       pageNumber={page}
                       width={PREVIEW_WIDTH}

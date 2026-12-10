@@ -31,12 +31,34 @@ type Shown = {
   aspect: number;
 };
 
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) return false;
-  for (let i = 0; i < a.byteLength; i++) {
-    if (a[i] !== b[i]) return false;
+/**
+ * Whether two files have identical bytes. Different sizes answer at once; an
+ * equal-size pair is compared once and shared by every thumbnail asking (all
+ * pages of a Custom document share one file, so one edit would otherwise run
+ * the same full comparison once per page on the UI thread).
+ */
+const sameContentCache = new WeakMap<Blob, WeakMap<Blob, Promise<boolean>>>();
+
+function sameContent(a: Blob, b: Blob): Promise<boolean> {
+  if (a === b) return Promise.resolve(true);
+  if (a.size !== b.size) return Promise.resolve(false);
+  let inner = sameContentCache.get(a);
+  if (!inner) {
+    inner = new WeakMap();
+    sameContentCache.set(a, inner);
   }
-  return true;
+  let result = inner.get(b);
+  if (!result) {
+    result = Promise.all([getPdfBytes(a), getPdfBytes(b)]).then(([x, y]) => {
+      if (x.byteLength !== y.byteLength) return false;
+      for (let i = 0; i < x.byteLength; i++) {
+        if (x[i] !== y[i]) return false;
+      }
+      return true;
+    });
+    inner.set(b, result);
+  }
+  return result;
 }
 
 /**
@@ -68,6 +90,7 @@ export function PdfThumb({
 
   useEffect(() => {
     let cancelled = false;
+    let releaseRequest: (() => void) | null = null;
 
     void (async () => {
       // Same bytes as what is shown (e.g. re-read after a save): reuse its render.
@@ -75,16 +98,16 @@ export function PdfThumb({
       const current = shownRef.current;
       if (current && current.file !== file) {
         try {
-          const [a, b] = await Promise.all([
-            getPdfBytes(current.renderFile),
-            getPdfBytes(file),
-          ]);
-          if (sameBytes(a, b)) renderFile = current.renderFile;
+          if (await sameContent(current.renderFile, file)) renderFile = current.renderFile;
         } catch {
           // fall through and render the new file
         }
       }
       if (cancelled) return;
+
+      // Hold the file while its page is being drawn — not only once shown —
+      // so a slow first render of a large file is never freed mid-way.
+      releaseRequest = retainPdfDocument(renderFile);
 
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
@@ -107,6 +130,7 @@ export function PdfThumb({
 
     return () => {
       cancelled = true;
+      releaseRequest?.();
     };
   }, [file, pageNumber, width]);
 

@@ -24,7 +24,7 @@ type PdfJsPage = {
     canvasContext: CanvasRenderingContext2D;
     viewport: { width: number; height: number };
     canvas: HTMLCanvasElement;
-  }) => { promise: Promise<void> };
+  }) => { promise: Promise<void>; cancel?: () => void };
   cleanup?: () => void;
 };
 
@@ -43,12 +43,19 @@ export type PageImage = {
 type DocEntry = {
   doc: Promise<PdfJsDocument>;
   refs: number;
+  /** Page images requested but not finished. A document is never freed while > 0. */
+  pending: number;
   images: Map<string, Promise<PageImage>>;
   releaseTimer: ReturnType<typeof setTimeout> | null;
 };
 
 const MAX_CONCURRENT_RENDERS = 2;
 const RELEASE_DELAY_MS = 30_000;
+/**
+ * A single page that takes longer than this is cancelled so it cannot hold a
+ * render slot forever (the thumbnail retries, then shows "Preview unavailable").
+ */
+export const PAGE_RENDER_TIMEOUT_MS = 90_000;
 const MAX_DEVICE_PIXEL_RATIO = 2;
 
 const docs = new Map<Blob, DocEntry>();
@@ -88,6 +95,7 @@ function entryFor(blob: Blob): DocEntry {
     const created: DocEntry = {
       doc: openDocument(blob),
       refs: 0,
+      pending: 0,
       images: new Map(),
       releaseTimer: null,
     };
@@ -115,7 +123,11 @@ function disposeEntry(blob: Blob, entry: DocEntry) {
 function scheduleRelease(blob: Blob, entry: DocEntry) {
   if (entry.releaseTimer) clearTimeout(entry.releaseTimer);
   entry.releaseTimer = setTimeout(() => {
-    if (entry.refs > 0 || docs.get(blob) !== entry) return;
+    entry.releaseTimer = null;
+    if (docs.get(blob) !== entry) return;
+    // Still shown, or pages still being drawn (large files can take a while to
+    // open): keep it. It is rescheduled when the last user / render finishes.
+    if (entry.refs > 0 || entry.pending > 0) return;
     disposeEntry(blob, entry);
   }, RELEASE_DELAY_MS);
 }
@@ -148,7 +160,10 @@ function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   return new Promise((resolve, reject) => {
     canvas.toBlob(
       (result) => (result ? resolve(result) : reject(new Error("Could not encode page."))),
-      "image/png",
+      // JPEG on the white page background: a fraction of PNG's size for scanned
+      // pages, which keeps memory low on large files.
+      "image/jpeg",
+      0.92,
     );
   });
 }
@@ -162,7 +177,53 @@ async function drawPage(
   if (pageNumber < 1 || pageNumber > doc.numPages) {
     throw new Error(`Page ${pageNumber} does not exist.`);
   }
-  return withRenderSlot(async () => {
+  return withRenderSlot(() =>
+    withTimeout(
+      (onCancel) => renderPage(doc, pageNumber, pixelWidth, onCancel),
+      PAGE_RENDER_TIMEOUT_MS,
+    ),
+  );
+}
+
+/**
+ * Run a task with a deadline. On timeout the task's cancel hook runs and the
+ * returned promise rejects, so the render slot is always given back.
+ */
+function withTimeout<T>(
+  task: (onCancel: (cancel: () => void) => void) => Promise<T>,
+  ms: number,
+): Promise<T> {
+  const hooks: { cancel: (() => void) | null; timer: ReturnType<typeof setTimeout> | null } = {
+    cancel: null,
+    timer: null,
+  };
+  const timeout = new Promise<never>((_, reject) => {
+    hooks.timer = setTimeout(() => {
+      try {
+        hooks.cancel?.();
+      } catch {
+        // ignore
+      }
+      reject(new Error("Page took too long to render."));
+    }, ms);
+  });
+  const work = task((fn) => {
+    hooks.cancel = fn;
+  });
+  // A late failure after the timeout must not surface as an unhandled rejection.
+  work.catch(() => undefined);
+  return Promise.race([work, timeout]).finally(() => {
+    if (hooks.timer) clearTimeout(hooks.timer);
+  });
+}
+
+async function renderPage(
+  doc: PdfJsDocument,
+  pageNumber: number,
+  pixelWidth: number,
+  onCancel: (cancel: () => void) => void,
+): Promise<PageImage> {
+  {
     const page = await doc.getPage(pageNumber);
     const base = page.getViewport({ scale: 1 });
     const scale = pixelWidth / Math.max(1, base.width);
@@ -175,7 +236,9 @@ async function drawPage(
       if (!ctx) throw new Error("Canvas is not available.");
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+      const task = page.render({ canvasContext: ctx, viewport, canvas });
+      if (task.cancel) onCancel(() => task.cancel!());
+      await task.promise;
       const image = await canvasToBlob(canvas);
       return {
         url: URL.createObjectURL(image),
@@ -187,7 +250,7 @@ async function drawPage(
       canvas.height = 0;
       page.cleanup?.();
     }
-  });
+  }
 }
 
 /**
@@ -208,12 +271,25 @@ export function getPdfPageImage(
   const key = `${pageNumber}@${pixelWidth}`;
   let image = entry.images.get(key);
   if (!image) {
-    image = drawPage(entry, pageNumber, pixelWidth);
+    entry.pending += 1;
+    if (entry.releaseTimer) {
+      clearTimeout(entry.releaseTimer);
+      entry.releaseTimer = null;
+    }
+    const created = drawPage(entry, pageNumber, pixelWidth);
+    image = created;
     // Do not cache failures — a later request retries.
-    image.catch(() => {
-      if (entry.images.get(key) === image) entry.images.delete(key);
-    });
-    entry.images.set(key, image);
+    void created
+      .catch(() => {
+        if (entry.images.get(key) === created) entry.images.delete(key);
+      })
+      .finally(() => {
+        entry.pending -= 1;
+        if (entry.refs <= 0 && entry.pending <= 0 && docs.get(blob) === entry) {
+          scheduleRelease(blob, entry);
+        }
+      });
+    entry.images.set(key, created);
   }
   return image;
 }
